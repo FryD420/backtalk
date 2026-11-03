@@ -46,6 +46,7 @@ class FakeClient:
     force_no_replay = False        # simulate an old CLI that never echoes
     on_query = None                # hook(client, prompt)
     on_interrupt = None            # hook(client)
+    on_stop_task = None            # hook(client, task_id); may raise
 
     def __init__(self, options=None):
         self.options = options
@@ -59,6 +60,7 @@ class FakeClient:
         self.max_iters = 0
         self.iterated = 0          # frames handed out
         self.interrupts = 0
+        self.stopped: list = []    # task ids stop_task was asked for
         self.connected = False
         self._query = FakeQuery()
         self.n = len(FakeClient.instances)
@@ -84,6 +86,11 @@ class FakeClient:
         self.interrupts += 1
         if FakeClient.on_interrupt:
             FakeClient.on_interrupt(self)
+
+    async def stop_task(self, task_id):
+        self.stopped.append(task_id)
+        if FakeClient.on_stop_task:
+            FakeClient.on_stop_task(self, task_id)
 
     async def set_permission_mode(self, mode):
         pass

@@ -692,6 +692,26 @@ class WarmBrain:
                 f"sending the command anyway (no interrupt)")
             return False
 
+    async def stop_task(self, task_id: str) -> tuple[bool, str | None]:
+        """Stop ONE background agent by id, through the SDK's own
+        stop_task. Never an interrupt: that one kills every agent. The
+        agent's end arrives later as the usual task frames, so the
+        floor's "got stopped" news is unchanged. (ok, error)."""
+        if self._client is None or self.lost:
+            return False, "the voice session is not connected"
+        info = self._tasks.get(task_id)
+        if info is None:
+            return False, "no running task with that id"
+        if info.get("status") in _TERMINAL:
+            return False, "that task already finished"
+        try:
+            await asyncio.wait_for(self._client.stop_task(task_id), 5)
+        except Exception as e:
+            return False, f"stop failed: {e}"[:200]
+        log(f"[brain] stopping task \"{info.get('label') or UNKNOWN}\" "
+            f"({task_id}) on request")
+        return True, None
+
     async def _rebuild(self):
         await self._stop_reader()
         self._close_all("rebuild")
