@@ -841,6 +841,53 @@ class Turns:
         return "sent"
 
 
+# Inbox controls (the phone's Allow / Deny / Stop buttons) apply on the
+# event loop, not on the inbox's worker thread, and never go through
+# typed_q or handle(): a button works within seconds even while a turn
+# is parked in settle_turn, and it never becomes conversation. Stays
+# under jarvis-gui's 5 s client timeout.
+CONTROL_TIMEOUT_S = 4.0
+
+
+async def apply_control(ctl, brain):
+    """Apply one inbox Control on the loop. Returns (applied, error);
+    a refusal always carries an error string."""
+    if ctl.action in ("allow", "deny"):
+        ok, err = apply_permission_control(ctl.action, ctl.id)
+    elif ctl.action == "stop":
+        ok, err = await brain.stop_task(ctl.id)
+    else:
+        ok, err = False, "unknown control action"   # fail closed
+    if not ok and not err:
+        err = "refused"
+    log(f"[control] {ctl.action} {ctl.id} -> "
+        + ("applied" if ok else f"refused: {err}"))
+    return ok, err
+
+
+def make_control_handler(loop, brain):
+    """The inbox's on_control callback. Called on a worker thread; hops
+    onto the loop and waits, but never longer than CONTROL_TIMEOUT_S."""
+    def handler(ctl):
+        fut = asyncio.run_coroutine_threadsafe(apply_control(ctl, brain),
+                                               loop)
+        try:
+            return fut.result(timeout=CONTROL_TIMEOUT_S)
+        except TimeoutError:
+            fut.cancel()
+            log(f"[control] {ctl.action} {ctl.id} -> timed out")
+            return False, "timed out applying the control"
+    return handler
+
+
+def boot_controls(loop, brain, typed_q, port):
+    """Start the inbox with controls on. A prompt file left by a crash
+    is stale (nothing is waiting after a restart), so clear it first."""
+    signals.permission_cleared()
+    return inbox.start(typed_q, port, log=log,
+                       on_control=make_control_handler(loop, brain))
+
+
 async def amain():
     open_mic = "--open-mic" in sys.argv
     barge_in = "--barge-in" in sys.argv
@@ -1002,7 +1049,8 @@ async def amain():
     turns = Turns(brain, floor, mouth)
     typed_q: "queue.Queue[str]" = queue.Queue()
     threading.Thread(target=_typed_reader, args=(typed_q,), daemon=True).start()
-    inbox.start(typed_q, CFG.get("inbox_port", 0), log=log)
+    boot_controls(asyncio.get_running_loop(), brain, typed_q,
+                  CFG.get("inbox_port", 0))
     typed_fut: asyncio.Future | None = None
 
     async def run_console(verb):
