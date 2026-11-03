@@ -22,6 +22,10 @@ Asserts:
   8. a timeout clears the status
   9. a spoken-over ask clears the status
  10. nothing waiting: a control is refused
+ 11. inbox text (inbox.InboxText) never answers a waiting prompt: a
+     typed "yes" from the GUI is talking over the question (a silent
+     deny, the words go on as a turn); a plain "yes" (terminal, voice)
+     still approves; an inbox quit phrase still denies
 
 Run:  .venv/Scripts/python tests/test_permission_control.py
 """
@@ -41,6 +45,7 @@ from fakes import (FakeClient, FakeMouth, Unspoken,  # noqa: E402
 
 import backtalk.brain as brain_mod  # noqa: E402
 import backtalk.main as main  # noqa: E402
+from backtalk import inbox  # noqa: E402
 from backtalk.floor import Floor  # noqa: E402
 
 # the bus file goes to a scratch folder, never the live .voice_permission
@@ -280,6 +285,52 @@ async def scenario():
     check("10. no prompt (deny too)",
           main.apply_permission_control("deny", "p-000000000000")
           == (False, "no permission prompt is waiting"))
+
+    # ---- 11. inbox text is never an answer
+    route = getattr(main, "_route_pending_answer", None)
+    inbox_text = getattr(inbox, "InboxText", None)
+    check("11. inbox.InboxText exists and is a str",
+          inbox_text is not None and issubclass(inbox_text, str))
+    check("11. main._route_pending_answer exists", route is not None)
+    if route is not None and inbox_text is not None:
+        asking = await ask()
+        consumed = route(inbox_text("yes"), None)
+        check("11. inbox 'yes' is not consumed as the answer",
+              consumed is False)
+        res = await asyncio.wait_for(asking, 2)
+        check("11. inbox 'yes' -> Deny, spoken over, never an Allow",
+              type(res).__name__ == "PermissionResultDeny"
+              and res.interrupt is False
+              and "spoke over" in res.message)
+
+        asking = await ask()
+        consumed = route("yes", None)
+        check("11. a plain 'yes' is consumed as the answer",
+              consumed is True)
+        res = await asyncio.wait_for(asking, 2)
+        check("11. a plain 'yes' still approves",
+              type(res).__name__ == "PermissionResultAllow")
+
+        asking = await ask()
+        consumed = route(inbox_text(main.QUIT_PHRASES[0]), None)
+        check("11. an inbox quit phrase falls through to quit",
+              consumed is False)
+        res = await asyncio.wait_for(asking, 2)
+        check("11. an inbox quit phrase still denies",
+              type(res).__name__ == "PermissionResultDeny")
+
+        asking = await ask()
+        consumed = route("yes", main._PERM["asked_at"] - 5.0)
+        check("11. a plain 'yes' begun before the ask is not an answer",
+              consumed is False)
+        res = await asyncio.wait_for(asking, 2)
+        check("11. ...and resolves as spoken over",
+              type(res).__name__ == "PermissionResultDeny"
+              and "spoke over" in res.message)
+
+        check("11. nothing waiting: nothing is consumed",
+              route("yes", None) is False
+              and route(inbox_text("yes"), None) is False)
 
     check("the live bus file was never written",
           not os.path.exists(main.signals._PERMISSION_FILE))

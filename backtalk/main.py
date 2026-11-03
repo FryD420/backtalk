@@ -92,7 +92,7 @@ QUIT_PHRASES = CFG["quit_phrases"]
 # ---- THE SPOKEN PERMISSION GATE (permission_mode "ask", the default).
 # When the agent wants a gated tool, the SDK routes the decision here:
 # the ask is spoken, the turn pauses (the SDK waits indefinitely; the
-# timeout below is ours), and the NEXT utterance or typed line is the
+# timeout below is ours), and the NEXT utterance or terminal line is the
 # answer. "yes" approves; anything else denies, with the user's own
 # words passed back as the reason. Silence means no.
 PERM_TIMEOUT_S = 75
@@ -160,6 +160,36 @@ def _deny_pending(reason=_INTERRUPT_ANSWER):
     f = _PERM["fut"]
     if f is not None and not f.done():
         f.set_result(reason)
+
+
+def _route_pending_answer(text, spoke_from=None):
+    """Offer one utterance or typed line to a pending spoken ask.
+    Returns True when it was consumed as the answer; False means it
+    goes on down the normal path (a turn, or quit).
+
+    A pending ask owns the next utterance IF that utterance started
+    after the ask was posed. Speech that began earlier is the user
+    interrupting the turn, not answering a question they never heard:
+    the ask resolves as a silent deny and the utterance falls through
+    as a normal interrupt. Inbox text (a GUI's chat box) is never an
+    answer either: it is treated exactly like talking over the
+    question, and only a control line (the Allow/Deny buttons) or the
+    voice/terminal answers. Quit wins either way, but only as an EXACT
+    phrase here ("No! Don't hang up, skip it" must stay a deny reason,
+    not kill the session)."""
+    f = _PERM["fut"]
+    if f is None or f.done():
+        return False
+    started_after = (spoke_from is None
+                     or spoke_from >= _PERM["asked_at"])
+    if _norm_speech(text) in {_norm_speech(q) for q in QUIT_PHRASES}:
+        f.set_result("no")
+        return False                 # falls through to the quit body
+    if started_after and not isinstance(text, inbox.InboxText):
+        f.set_result(text)
+        return True
+    _deny_pending()
+    return False
 
 
 def new_prompt_id():
@@ -1238,26 +1268,8 @@ async def amain():
         when the utterance STARTED (the PTT press), so an answer can be
         told apart from speech that began before the ask even existed."""
         log(f"[you]    {text}")
-        # A pending spoken permission ask owns the next utterance IF
-        # that utterance started after the ask was posed. Speech that
-        # began earlier is the user interrupting the turn, not
-        # answering a question they never heard: the ask resolves as a
-        # silent deny and the utterance falls through as a normal
-        # interrupt. Quit wins either way, but only as an EXACT phrase
-        # here ("No! Don't hang up, skip it" must stay a deny reason,
-        # not kill the session).
-        if _PERM["fut"] is not None and not _PERM["fut"].done():
-            started_after = (spoke_from is None
-                             or spoke_from >= _PERM["asked_at"])
-            if _norm_speech(text) in {_norm_speech(q)
-                                      for q in QUIT_PHRASES}:
-                _PERM["fut"].set_result("no")
-                # falls through to the quit body below
-            elif started_after:
-                _PERM["fut"].set_result(text)
-                return True
-            else:
-                _deny_pending()
+        if _route_pending_answer(text, spoke_from):
+            return True
         # A pending auto-approve confirm owns it too, for two minutes;
         # after that it expires and speech flows normally again.
         verb = None

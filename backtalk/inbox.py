@@ -30,6 +30,8 @@ Multi-line text collapses into one message, so a pasted block is one turn.
 A line carries text OR control, never both, and a control never touches
 the chat queue: it goes to the on_control handler, which applies it.
 ok on a control line means applied; ok on a text line still means queued.
+Inbox text never answers a waiting permission prompt (a typed "yes" is
+talking over the question); answer one with an allow/deny control line.
 
 Loopback only, by construction, and off unless inbox_port is set.
 """
@@ -49,6 +51,13 @@ MAX_CONNS = 8                # one local GUI, not a web server; 8 is plenty
 _ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 # action -> the one id field it carries
 _CONTROL_FIELDS = {"allow": "prompt_id", "deny": "prompt_id", "stop": "task_id"}
+
+
+class InboxText(str):
+    """Text that came in over the inbox, not the terminal. A str, so
+    every typed_q consumer works unchanged; main.py checks the type so a
+    typed "yes" from a GUI can never answer a permission prompt."""
+    __slots__ = ()
 
 
 @dataclass(frozen=True)
@@ -132,7 +141,7 @@ def _serve_conn(conn, q, log, sem, on_control=None):
                             reply = {"ok": False, "error": "control failed"}
                             log(f"[inbox] control {text.action} {text.id} failed")
                 else:
-                    q.put(text)
+                    q.put(InboxText(text))   # already cleaned above
                     log(f"[inbox] {text[:120]}")
                     reply = {"ok": True}
                 f.write((json.dumps(reply) + "\n").encode("utf-8"))

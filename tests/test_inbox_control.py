@@ -104,6 +104,15 @@ s.close()
 check("8. same connection survives the raise",
       r1 == {"ok": False, "error": "control failed"} and r2 == {"ok": True} and q3.get(timeout=5) == "same conn")
 
+# 9. text from the inbox is marked as inbox text on the queue, so the
+# main loop can tell it from the terminal: it never answers a prompt
+q4 = queue.Queue()
+port4 = inbox.start(q4, free_port(), log=lambda s: None)
+check("9. text queued", send(port4, {"text": "  yes  "}) == {"ok": True})
+got = q4.get(timeout=5)
+check("9. queued as inbox.InboxText, already cleaned",
+      isinstance(got, getattr(inbox, "InboxText", ())) and got == "yes")
+
 if failures:
     print(f"{len(failures)} check(s) FAILED: {failures}")
     sys.exit(1)
