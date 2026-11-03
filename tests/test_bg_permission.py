@@ -24,7 +24,9 @@ Asserts:
 Run:  .venv/Scripts/python tests/test_bg_permission.py
 """
 import asyncio
+import os
 import sys
+import tempfile
 import types
 from pathlib import Path
 
@@ -44,6 +46,10 @@ from backtalk.floor import Chunker, Floor  # noqa: E402
 main.signals.static_start = lambda: None
 main.signals.static_stop = lambda: None
 main.signals.set_state = lambda s: None
+# the real gate publishes its prompt: point that at a scratch folder,
+# never the live .voice_permission
+main.signals._PERMISSION_FILE = os.path.join(tempfile.mkdtemp(),
+                                             ".voice_permission")
 brain_mod.ClaudeSDKClient = FakeClient
 
 failures: list = []

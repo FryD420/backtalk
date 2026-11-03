@@ -63,6 +63,7 @@ import asyncio
 import json
 import os
 import queue
+import secrets
 import socket
 import sys
 import threading
@@ -96,9 +97,12 @@ QUIT_PHRASES = CFG["quit_phrases"]
 # words passed back as the reason. Silence means no.
 PERM_TIMEOUT_S = 75
 _PERM = {"fut": None, "asked_at": 0.0,   # pending ask + when it was posed
-         "hinted": False}                # escape-hatch hint said yet?
+         "hinted": False,                # escape-hatch hint said yet?
+         "id": None}                     # the waiting prompt's id
 _CONFIRM = {"verb": None, "at": 0.0}     # pending "say confirm" + when
 _INTERRUPT_ANSWER = "\x00interrupt"      # sentinel: spoken over, or stopped
+_CONTROL_ALLOW = "\x00allow"             # sentinel: the Allow button
+_CONTROL_DENY = "\x00deny"               # sentinel: the Deny button
 # Live AUTO-APPROVE is OUR flag, not an SDK mode flip: the CLI refuses
 # a live switch INTO bypassPermissions unless it was launched with the
 # danger flag, so instead the gate below auto-approves silently while
@@ -156,6 +160,25 @@ def _deny_pending(reason=_INTERRUPT_ANSWER):
     f = _PERM["fut"]
     if f is not None and not f.done():
         f.set_result(reason)
+
+
+def new_prompt_id():
+    """A fresh id for one permission prompt. It is published with the
+    prompt, and a control answer has to quote it back, so a button
+    pressed for an old prompt can never answer a newer one."""
+    return "p-" + secrets.token_hex(6)
+
+
+def apply_permission_control(action, prompt_id):
+    """Answer the waiting prompt with a button ("allow" or "deny"), by
+    its id. Runs on the event-loop thread. Returns (applied, error)."""
+    f = _PERM["fut"]
+    if f is None or f.done():
+        return False, "no permission prompt is waiting"
+    if prompt_id != _PERM["id"]:
+        return False, "stale or unknown prompt id"
+    f.set_result(_CONTROL_ALLOW if action == "allow" else _CONTROL_DENY)
+    return True, None
 
 
 def _human_what(tool, tool_input, ctx):
@@ -255,6 +278,13 @@ def make_permission_gate(floor):
             ask += (" And any time you're done with these checks, say "
                     "stop asking for permission.")
         floor.prompt(ask)
+        # the prompt's id, published with it; it stays the same across
+        # a "details" re-ask, so a button still answers this prompt
+        pid = new_prompt_id()
+        _PERM["id"] = pid
+        signals.permission_waiting(
+            pid, tool, what, detail,
+            from_bg=getattr(floor.brain, "open_origin", None) == "bg")
         answer = None
         try:
             deadline = loop.time() + PERM_TIMEOUT_S
@@ -282,6 +312,11 @@ def make_permission_gate(floor):
                         # keep the ring honest while we wait
                         if not mouth.speaking:
                             signals.set_state("listening")
+                if got in (_CONTROL_ALLOW, _CONTROL_DENY):
+                    # a button, never words: checked first, since
+                    # _norm_speech would read the sentinel as "allow"
+                    answer = got
+                    break
                 if (got != _INTERRUPT_ANSWER
                         and _norm_speech(got) in _DETAILS):
                     # read the full literal form, then ask again with a
@@ -294,7 +329,13 @@ def make_permission_gate(floor):
                     continue
                 answer = got
         finally:
-            _PERM["fut"] = None
+            # only the prompt that still owns the slot empties it: a
+            # displaced ask ending must not clear the newer one. The
+            # status clear is id-matched, so it is always safe.
+            if _PERM["id"] == pid:
+                _PERM["fut"] = None
+                _PERM["id"] = None
+            signals.permission_cleared(pid)
         if answer == _INTERRUPT_ANSWER:
             log("[perm]   turn interrupted, denied silently")
             return PermissionResultDeny(
@@ -302,10 +343,19 @@ def make_permission_gate(floor):
                 message="Not approved: the user spoke over this "
                         "question before answering it.",
                 interrupt=False)
-        approved = _norm_speech(answer) in _YES
         # the model keeps working either way: restore the working state
         signals.set_state("thinking")
         signals.static_start()
+        if answer == _CONTROL_ALLOW:
+            log(f"[perm]   approved by control ({pid})")
+            return PermissionResultAllow(behavior="allow")
+        if answer == _CONTROL_DENY:
+            log(f"[perm]   denied by control ({pid})")
+            return PermissionResultDeny(
+                behavior="deny",
+                message="Denied with the Deny button. No reason was given.",
+                interrupt=False)
+        approved = _norm_speech(answer) in _YES
         if approved:
             log("[perm]   approved by voice")
             return PermissionResultAllow(behavior="allow")
