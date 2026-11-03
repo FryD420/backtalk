@@ -57,7 +57,7 @@ Two engines, and the setup wizard offers you both instead of quietly defaulting.
 
 ## Give it a face (optional)
 
-backtalk writes tiny state files while it listens, thinks, and speaks, so anything can watch them and react in real time: `.voice_state`, `.voice_waveform`, `.voice_loading_pid`, plus `.voice_heartbeat` (unix time, rewritten every ~2 s while backtalk is alive — stale means dead or hung) and `.voice_activity` (JSON `{ts, turn_started, line}` naming what the agent is doing mid-turn, e.g. `Read: foo.py`; deleted when the turn ends), and `.voice_unspoken` (JSON lines `{ts, origin, reason, what, partial, text}`: agent text that was not spoken, such as background news while `background_speech` is off or the rest of a reply you cut off; trimmed to its newest 200 lines past 256 KB), and `.voice_heard` (JSON lines `{ts, task_id, label}`: one per background task whose news was spoken to the end; nothing for news that was cut off, capped, or never spoken. `task_id` is the CLI's task id, which for a background agent is its agent id, so a dashboard can match it to the agent's transcript; trimmed to its newest 500 lines past 64 KB), and `.voice_permission` (JSON `{ts, id, tool, what, detail, from_bg}`: the permission question that is waiting for an answer right now. It exists only while a prompt waits, and it is removed when the prompt is answered, times out, or is spoken over, when backtalk exits cleanly, and at boot, so a leftover from a crash never lingers. `id` is the prompt id a screen sends back with an Allow or Deny). All in `signals_dir`.
+backtalk writes tiny state files while it listens, thinks, and speaks, so anything can watch them and react in real time: `.voice_state`, `.voice_waveform`, `.voice_loading_pid`, plus `.voice_heartbeat` (unix time, rewritten every ~2 s while backtalk is alive — stale means dead or hung) and `.voice_activity` (JSON `{ts, turn_started, line}` naming what the agent is doing mid-turn, e.g. `Read: foo.py`; deleted when the turn ends), and `.voice_unspoken` (JSON lines `{ts, origin, reason, what, partial, text}`: agent text that was not spoken, such as background news while `background_speech` is off or the rest of a reply you cut off; trimmed to its newest 200 lines past 256 KB), and `.voice_heard` (JSON lines `{ts, task_id, label}`: one per background task whose news was spoken to the end; nothing for news that was cut off, capped, or never spoken. `task_id` is the CLI's task id, which for a background agent is its agent id, so a dashboard can match it to the agent's transcript; trimmed to its newest 500 lines past 64 KB), and `.voice_permission` (JSON `{ts, id, tool, what, detail, from_bg}`: the permission question that is waiting for an answer right now. It exists only while a prompt waits, and it is removed when the prompt is answered, times out, or is talked or typed over, and when backtalk exits cleanly. A leftover from a crash is cleared at the next start, before the heartbeat begins and before anything can ask a new question, so a screen never mistakes it for a live one. `id` is the prompt id a screen sends back with an Allow or Deny). All in `signals_dir`.
 
 - **[ai-visualizer](https://github.com/jaredrhod/ai-visualizer)** is the matching face: four full-screen visualizers, including the living circuit board from my videos. Point its `bus_dir` at this folder (or set `signals_dir` here to its folder) and it performs your actual conversation, idling, listening, thinking, and speaking along with the voice.
 - **[barehands](https://github.com/jaredrhod/barehands)**: point `barehands_state_dir` at its `state/` folder and the on-screen ring becomes your agent's face, breathing while idle, spinning while thinking, and pulsing with the voice while it talks.
@@ -81,25 +81,29 @@ so a pasted block is one turn rather than twenty.
 **`{"ok": true}` means queued, not "spoken as a turn."** The loop
 decides what a queued line actually does with it, and that depends on
 what backtalk is doing when it arrives: it can become a conversational
-turn with a spoken reply, but it can just as easily be consumed as the
-answer to a pending spoken permission check, as a voice-console verb
+turn with a spoken reply, but it can just as easily end a pending
+spoken permission check (typing over the question denies it, and the
+line then goes on as a turn), be consumed as a voice-console verb
 ("clear the session", "usage report", ...), as a hangup phrase, or be
 dropped unread if it lands while backtalk is shutting down. Don't build
 retry or echo logic on the assumption that `ok: true` guarantees a
 conversational reply is coming — it only guarantees the line was
 accepted and handed off.
 
-**Security: text you send here can control backtalk, not just talk to
-it.** The inbox feeds the exact same queue as the microphone and the
-terminal, so anything with local access to the port can do anything a
-typed or spoken line can do — including answering a pending permission
-gate (a line that says `yes` approves whatever backtalk just asked to
-do) and driving the voice console. In particular, sending the console
+**Security: what you send here can control backtalk, not just talk to
+it.** The inbox feeds the same queue as the microphone and the
+terminal, so anything with local access to the port can drive the voice
+console. Inbox text can no longer approve a waiting permission prompt
+(typing `yes` here counts as talking over the question, so it is
+denied), but an `allow` control line can, and any program on this
+machine that can reach the port and read `.voice_permission` can send
+one. Inbox text can also still turn the checks off: sending the console
 phrase `stop asking for permission` followed by `confirm` flips
 `permission_mode` to `bypassPermissions` (auto-approve), and that
-change is written to `backtalk.json` and **survives a restart**. Only
-run software you trust on a machine where you'd trust it with your
-keyboard, and only enable `inbox_port` for programs you control.
+change is written to `backtalk.json` and **survives a restart**. So the
+port carries the same trust as your keyboard. Only run software you
+trust on a machine where you'd trust it with your keyboard, and only
+enable `inbox_port` for programs you control.
 
 **Control lines: answer a prompt or stop one agent.** Besides text, a
 line can carry a control. These are the three, exactly:
@@ -124,6 +128,9 @@ meaning differs, though: **`ok` on a control means it was applied, while
   an allow or deny control line, or by voice.
 - A prompt id only works while its prompt is still waiting. A second
   answer for the same id is refused, and so is a wrong one.
+- A control that replies `"timed out applying the control"` may still
+  have been applied. Read `.voice_permission` again (or the list of
+  running agents, for a stop) to see what actually happened.
 - Text containing a NUL character is refused.
 
 **Idle connections are closed after 60 seconds with no error frame** —
@@ -134,7 +141,7 @@ before the cut.
 ## The fine print that matters
 
 - **Usage:** every spoken turn is a real Claude Code turn, so a long voice session uses your plan the same way a long typing session does. The config pins the fast model tier on purpose; it's most of the speed, and it's the lighter draw.
-- **Permissions: ask first, auto-approve by choice.** The default is `"ask"`: gated actions get a spoken permission check, answered by voice or by typing, and silence for about 75 seconds means no. `"bypassPermissions"` is auto-approve: the agent acts without asking, exactly like a terminal session with approvals off. Never hand-edit the file to switch; tell your agent to change it (takes effect the next time the voice line starts), or say "stop asking for permission" / "start asking again" in a voice session for a flip that happens immediately and saves itself.
+- **Permissions: ask first, auto-approve by choice.** The default is `"ask"`: gated actions get a spoken permission check, answered by voice, by typing in backtalk's own terminal, or by an Allow/Deny control line (see "The inbox" above), and silence for about 75 seconds means no. `"bypassPermissions"` is auto-approve: the agent acts without asking, exactly like a terminal session with approvals off. Never hand-edit the file to switch; tell your agent to change it (takes effect the next time the voice line starts), or say "stop asking for permission" / "start asking again" in a voice session for a flip that happens immediately and saves itself.
 - **Two microphone modes, and the words mean what you think.** Push to talk (the default): the mic is closed except while you hold the key, so nothing records in the background, ever. **Hands-free listening**: always listening with voice detection; the setup asks which you want, "go hands free" / "push to talk mode" switches live and saves itself, and the talk key still works in hands-free as your interrupt. Tradeoffs in `TROUBLESHOOTING.md`. (Hands-free is about the MICROPHONE. Approvals are a separate setting called auto-approve; the two never share a name.)
 - **The talk key needs a global key listener.** For the key to work when the voice line isn't your focused window, the process has to watch keyboard events system-wide. `backtalk/ptt.py` compares each event against the one key you configured and discards the rest. It stores nothing and writes nothing anywhere. Ninety-one lines, so you can read all of it in a minute. macOS asks for Input Monitoring permission before it will run, which is the OS telling you what the program can see.
 - **Pin the microphone if you wear a headset.** By default it records from the system default input, which the OS hands to a headset the moment one connects, taking your voice down the narrowband call profile and degrading what you hear at the same time. Set `"mic_device"` in backtalk.json to the input you want, by name (`"MacBook Pro Microphone"`), and the mic stays put whatever connects for output. A name that matches nothing falls back to the default with a log line rather than going mute. (Credit where due: this grew out of a proposal by MacphersonDesigns.)
