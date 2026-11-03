@@ -57,7 +57,7 @@ Two engines, and the setup wizard offers you both instead of quietly defaulting.
 
 ## Give it a face (optional)
 
-backtalk writes tiny state files while it listens, thinks, and speaks, so anything can watch them and react in real time: `.voice_state`, `.voice_waveform`, `.voice_loading_pid`, plus `.voice_heartbeat` (unix time, rewritten every ~2 s while backtalk is alive — stale means dead or hung) and `.voice_activity` (JSON `{ts, turn_started, line}` naming what the agent is doing mid-turn, e.g. `Read: foo.py`; deleted when the turn ends), and `.voice_unspoken` (JSON lines `{ts, origin, reason, what, partial, text}`: agent text that was not spoken, such as background news while `background_speech` is off or the rest of a reply you cut off; trimmed to its newest 200 lines past 256 KB), and `.voice_heard` (JSON lines `{ts, task_id, label}`: one per background task whose news was spoken to the end; nothing for news that was cut off, capped, or never spoken. `task_id` is the CLI's task id, which for a background agent is its agent id, so a dashboard can match it to the agent's transcript; trimmed to its newest 500 lines past 64 KB). All in `signals_dir`.
+backtalk writes tiny state files while it listens, thinks, and speaks, so anything can watch them and react in real time: `.voice_state`, `.voice_waveform`, `.voice_loading_pid`, plus `.voice_heartbeat` (unix time, rewritten every ~2 s while backtalk is alive — stale means dead or hung) and `.voice_activity` (JSON `{ts, turn_started, line}` naming what the agent is doing mid-turn, e.g. `Read: foo.py`; deleted when the turn ends), and `.voice_unspoken` (JSON lines `{ts, origin, reason, what, partial, text}`: agent text that was not spoken, such as background news while `background_speech` is off or the rest of a reply you cut off; trimmed to its newest 200 lines past 256 KB), and `.voice_heard` (JSON lines `{ts, task_id, label}`: one per background task whose news was spoken to the end; nothing for news that was cut off, capped, or never spoken. `task_id` is the CLI's task id, which for a background agent is its agent id, so a dashboard can match it to the agent's transcript; trimmed to its newest 500 lines past 64 KB), and `.voice_permission` (JSON `{ts, id, tool, what, detail, from_bg}`: the permission question that is waiting for an answer right now. It exists only while a prompt waits, and it is removed when the prompt is answered, times out, or is spoken over, when backtalk exits cleanly, and at boot, so a leftover from a crash never lingers. `id` is the prompt id a screen sends back with an Allow or Deny). All in `signals_dir`.
 
 - **[ai-visualizer](https://github.com/jaredrhod/ai-visualizer)** is the matching face: four full-screen visualizers, including the living circuit board from my videos. Point its `bus_dir` at this folder (or set `signals_dir` here to its folder) and it performs your actual conversation, idling, listening, thinking, and speaking along with the voice.
 - **[barehands](https://github.com/jaredrhod/barehands)**: point `barehands_state_dir` at its `state/` folder and the on-screen ring becomes your agent's face, breathing while idle, spinning while thinking, and pulsing with the voice while it talks.
@@ -100,6 +100,31 @@ phrase `stop asking for permission` followed by `confirm` flips
 change is written to `backtalk.json` and **survives a restart**. Only
 run software you trust on a machine where you'd trust it with your
 keyboard, and only enable `inbox_port` for programs you control.
+
+**Control lines: answer a prompt or stop one agent.** Besides text, a
+line can carry a control. These are the three, exactly:
+
+    {"control": {"action": "allow", "prompt_id": "<id>"}}
+    {"control": {"action": "deny", "prompt_id": "<id>"}}
+    {"control": {"action": "stop", "task_id": "<id>"}}
+
+The prompt id comes from `.voice_permission` (see "Give it a face"), and
+the task id is the background agent's id. The reply is the same shape as
+for text: `{"ok": true}`, or `{"ok": false, "error": "<text>"}`. The
+meaning differs, though: **`ok` on a control means it was applied, while
+`ok` on text still only means queued.**
+
+- A line carries text or a control, never both, and a line with both is
+  refused. Text is never read as a control, whatever it says.
+- Stop ends one background agent, picked by its id. It never interrupts
+  the others, or the conversation.
+- Inbox text never answers a waiting permission prompt. If you type
+  while a prompt waits, that counts as talking over it: the prompt is
+  denied and your text goes on as a normal message. Answer a prompt with
+  an allow or deny control line, or by voice.
+- A prompt id only works while its prompt is still waiting. A second
+  answer for the same id is refused, and so is a wrong one.
+- Text containing a NUL character is refused.
 
 **Idle connections are closed after 60 seconds with no error frame** —
 just an EOF. A GUI that wants to hold a persistent socket open needs to
