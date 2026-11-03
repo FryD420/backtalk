@@ -23,41 +23,87 @@ desync documented in brain.WarmBrain._read_pipe().
 Protocol: JSON Lines over TCP, one object per line, UTF-8.
   ->  {"text": "what's the status?"}
   <-  {"ok": true}                      or  {"ok": false, "error": "..."}
+  ->  {"control": {"action": "allow", "prompt_id": "p-1a2b3c4d5e6f"}}
+  ->  {"control": {"action": "deny",  "prompt_id": "p-1a2b3c4d5e6f"}}
+  ->  {"control": {"action": "stop",  "task_id": "a7f3c2"}}
 Multi-line text collapses into one message, so a pasted block is one turn.
+A line carries text OR control, never both, and a control never touches
+the chat queue: it goes to the on_control handler, which applies it.
+ok on a control line means applied; ok on a text line still means queued.
 
 Loopback only, by construction, and off unless inbox_port is set.
 """
 import os
+import re
 import json
 import queue
 import socket
 import threading
+from dataclasses import dataclass
 
 from backtalk.typed import clean_typed, join_paste
 
 MAX_LINE = 256 * 1024        # a generous paste; anything bigger is junk
 MAX_CONNS = 8                # one local GUI, not a web server; 8 is plenty
 
+_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+# action -> the one id field it carries
+_CONTROL_FIELDS = {"allow": "prompt_id", "deny": "prompt_id", "stop": "task_id"}
+
+
+@dataclass(frozen=True)
+class Control:
+    action: str      # "allow" | "deny" | "stop"
+    id: str          # the prompt id (allow/deny) or task id (stop)
+
+
+def _parse_control(ctl):
+    """Validate a "control" value. Returns (Control, None) or (None, error)."""
+    if not isinstance(ctl, dict):
+        return None, "bad control fields"
+    action = ctl.get("action")
+    if not isinstance(action, str):
+        return None, "bad control fields"
+    field = _CONTROL_FIELDS.get(action)
+    if field is None:
+        return None, "unknown control action"
+    if set(ctl) != {"action", field}:
+        return None, "bad control fields"
+    cid = ctl[field]
+    # fullmatch, not $: a trailing newline must not slip through
+    if not isinstance(cid, str) or not _ID_RE.fullmatch(cid):
+        return None, "bad id"
+    return Control(action, cid), None
+
 
 def handle_payload(raw: str):
-    """Parse one request line. Returns (text, None) or (None, error).
-    Pure — no sockets, no queue — so the protocol is testable alone."""
+    """Parse one request line. Returns (text, None), (Control, None) or
+    (None, error). Pure — no sockets, no queue — so the protocol is
+    testable alone."""
     try:
         obj = json.loads(raw)
     except (ValueError, TypeError):
         return None, "not valid JSON"
     if not isinstance(obj, dict):
         return None, "expected a JSON object"
+    if "control" in obj:
+        if "text" in obj:
+            return None, "a line carries text or control, never both"
+        return _parse_control(obj["control"])
     text = obj.get("text")
     if not isinstance(text, str):
         return None, 'missing string field "text"'
+    # main.py uses NUL-prefixed words as internal permission-gate
+    # sentinels; chat text must never be able to forge one.
+    if "\x00" in text:
+        return None, "text may not contain NUL"
     text = join_paste(text) if "\n" in text else clean_typed(text)
     if not text:
         return None, "empty message"
     return text, None
 
 
-def _serve_conn(conn, q, log, sem):
+def _serve_conn(conn, q, log, sem, on_control=None):
     """One connection: read request lines until the peer goes away."""
     try:
         conn.settimeout(60)
@@ -72,6 +118,19 @@ def _serve_conn(conn, q, log, sem):
                 text, err = handle_payload(raw)
                 if err:
                     reply = {"ok": False, "error": err}
+                elif isinstance(text, Control):
+                    # never onto q: a control is applied, not chatted
+                    if on_control is None:
+                        reply = {"ok": False, "error": "controls are not enabled"}
+                    else:
+                        try:
+                            applied, cerr = on_control(text)
+                            reply = ({"ok": True} if applied
+                                     else {"ok": False, "error": cerr})
+                            log(f"[inbox] control {text.action} {text.id}")
+                        except Exception:
+                            reply = {"ok": False, "error": "control failed"}
+                            log(f"[inbox] control {text.action} {text.id} failed")
                 else:
                     q.put(text)
                     log(f"[inbox] {text[:120]}")
@@ -84,7 +143,7 @@ def _serve_conn(conn, q, log, sem):
         sem.release()
 
 
-def _accept_loop(srv, q, log, sem):
+def _accept_loop(srv, q, log, sem, on_control=None):
     while True:
         try:
             conn, addr = srv.accept()
@@ -111,7 +170,7 @@ def _accept_loop(srv, q, log, sem):
                 pass
             continue
         try:
-            threading.Thread(target=_serve_conn, args=(conn, q, log, sem),
+            threading.Thread(target=_serve_conn, args=(conn, q, log, sem, on_control),
                              daemon=True).start()
         except Exception as e:
             # The thread never got a chance to run, so nobody else will
@@ -125,9 +184,12 @@ def _accept_loop(srv, q, log, sem):
             log(f"[inbox] failed to start connection thread ({e})")
 
 
-def start(q: "queue.Queue[str]", port: int, log=print, max_conns=MAX_CONNS):
+def start(q: "queue.Queue[str]", port: int, log=print, max_conns=MAX_CONNS,
+          on_control=None):
     """Bind 127.0.0.1:port and serve on a daemon thread. Returns the
-    bound port, or None when disabled or unavailable. Never raises."""
+    bound port, or None when disabled or unavailable. Never raises.
+    on_control(Control) -> (applied: bool, error: str | None) handles
+    control lines; without it they are refused."""
     try:
         port = int(port)
     except (TypeError, ValueError):
@@ -156,7 +218,7 @@ def start(q: "queue.Queue[str]", port: int, log=print, max_conns=MAX_CONNS):
             f"typed input from other programs is off this session")
         return None
     try:
-        threading.Thread(target=_accept_loop, args=(srv, q, log, sem),
+        threading.Thread(target=_accept_loop, args=(srv, q, log, sem, on_control),
                          daemon=True).start()
         log(f"[inbox] listening on 127.0.0.1:{port}")
     except Exception as e:
