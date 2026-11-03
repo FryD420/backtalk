@@ -41,6 +41,7 @@ is the whole integration surface:
                       which for a background agent is its agent id.
                       Appended; trimmed to the newest 500 lines once it
                       passes 64 KB
+  .voice_permission   JSON {ts, id, tool, what, detail, from_bg} while a permission prompt waits; removed when it is answered, times out or is spoken over
 
 Written to signals_dir (default: the repo root). Visualizers built on
 this contract just work. The heartbeat and activity files are how a face
@@ -81,6 +82,7 @@ _UNSPOKEN_KEEP_LINES = 200
 _HEARD_FILE = os.path.join(_DIR, ".voice_heard")
 _HEARD_MAX_BYTES = 64 * 1024
 _HEARD_KEEP_LINES = 500
+_PERMISSION_FILE = os.path.join(_DIR, ".voice_permission")
 
 _BH = CFG.get("barehands_state_dir") or ""
 _BH_STATE = os.path.join(_BH, "state") if _BH else ""
@@ -259,6 +261,55 @@ def heard(task_id, label=None):
         pass
 
 
+def permission_waiting(prompt_id, tool, what, detail, from_bg):
+    """A permission prompt is waiting on the person: publish it.
+
+      {ts, id, tool, what, detail, from_bg}
+
+    id is the prompt's id ("p-" + 12 hex), the handle a face answers it
+    by. tool is the CLI tool name, what the short spoken description,
+    detail the longer on-screen one, from_bg whether a background turn
+    raised it. The file exists only while the prompt waits
+    (permission_cleared removes it).
+
+    Written atomically (temp file, then replace), unlike the other bus
+    files: a torn read here could show a face the wrong prompt id, and
+    the id is what an allow or deny is applied to. Like every bus
+    write, it never raises."""
+    try:
+        rec = {"ts": time.time(), "id": str(prompt_id), "tool": str(tool),
+               "what": str(what), "detail": str(detail),
+               "from_bg": bool(from_bg)}
+        tmp = _PERMISSION_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(rec))
+        os.replace(tmp, _PERMISSION_FILE)
+    except Exception:
+        pass
+
+
+def permission_cleared(prompt_id=None):
+    """The prompt is over (answered, timed out, spoken over): remove it.
+
+    With an id, removes the file only when it still holds THAT prompt,
+    so a late clear for an old prompt cannot erase a newer one. An
+    unreadable file counts as a match and is removed. With no id,
+    removes whatever is there. Never raises."""
+    try:
+        if prompt_id is not None:
+            try:
+                with open(_PERMISSION_FILE, encoding="utf-8") as f:
+                    if json.load(f).get("id") != prompt_id:
+                        return
+            except FileNotFoundError:
+                return
+            except Exception:
+                pass                         # unreadable: remove it
+        os.remove(_PERMISSION_FILE)
+    except Exception:
+        pass
+
+
 _rate_limits: dict = {}
 
 
@@ -406,7 +457,7 @@ def heartbeat_stop():
     if _hb_thread is not None:
         _hb_stop_evt.set()
         _hb_thread = None
-    for path in (_HEARTBEAT_FILE, _ACTIVITY_FILE):
+    for path in (_HEARTBEAT_FILE, _ACTIVITY_FILE, _PERMISSION_FILE):
         try:
             os.remove(path)
         except OSError:
