@@ -294,7 +294,13 @@ def permission_cleared(prompt_id=None):
     With an id, removes the file only when it still holds THAT prompt,
     so a late clear for an old prompt cannot erase a newer one. An
     unreadable file counts as a match and is removed. With no id,
-    removes whatever is there. Never raises."""
+    removes whatever is there, plus any leftover temp file from a write
+    that died before its replace. Never raises."""
+    if prompt_id is None:
+        try:
+            os.remove(_PERMISSION_FILE + ".tmp")
+        except Exception:
+            pass
     try:
         if prompt_id is not None:
             try:
@@ -457,7 +463,8 @@ def heartbeat_stop():
     if _hb_thread is not None:
         _hb_stop_evt.set()
         _hb_thread = None
-    for path in (_HEARTBEAT_FILE, _ACTIVITY_FILE, _PERMISSION_FILE):
+    for path in (_HEARTBEAT_FILE, _ACTIVITY_FILE, _PERMISSION_FILE,
+                 _PERMISSION_FILE + ".tmp"):
         try:
             os.remove(path)
         except OSError:

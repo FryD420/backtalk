@@ -32,7 +32,9 @@ Asserts (spec section 7, test_floor):
 Run:  .venv/Scripts/python tests/test_floor.py
 """
 import asyncio
+import os
 import sys
+import tempfile
 import types
 from pathlib import Path
 
@@ -48,6 +50,12 @@ from backtalk.floor import (BG_SPEAK, DEFAULT_LINES, IDLE,  # noqa: E402
                             INTERRUPTING, Chunker, Floor, describe_task,
                             fill_line)
 from backtalk.jobs import job_label  # noqa: E402
+from backtalk import signals  # noqa: E402
+
+# The floor records heard news through signals.heard: point it at a
+# scratch folder, never the live .voice_heard (signals_dir defaults to
+# the repo root, which in the live checkout IS the live bus).
+signals._HEARD_FILE = os.path.join(tempfile.mkdtemp(), ".voice_heard")
 
 failures: list = []
 check = check_factory(failures)

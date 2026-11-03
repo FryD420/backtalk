@@ -904,6 +904,11 @@ def make_control_handler(loop, brain):
         try:
             return fut.result(timeout=CONTROL_TIMEOUT_S)
         except TimeoutError:
+            # A timeout does NOT mean "not applied": the apply may have
+            # landed (or still land) after the wait gave up — a stop
+            # waits on the SDK longer than this. The caller re-reads
+            # .voice_permission (or the roster) to see what happened.
+            # The error string is wire contract; keep it exact.
             fut.cancel()
             log(f"[control] {ctl.action} {ctl.id} -> timed out")
             return False, "timed out applying the control"
@@ -911,9 +916,10 @@ def make_control_handler(loop, brain):
 
 
 def boot_controls(loop, brain, typed_q, port):
-    """Start the inbox with controls on. A prompt file left by a crash
-    is stale (nothing is waiting after a restart), so clear it first."""
-    signals.permission_cleared()
+    """Start the inbox with controls on. It does NOT clear the prompt
+    file: amain clears a crash's stale prompt before the heartbeat
+    starts, and by the time this runs a background agent may have raised
+    a REAL prompt (during the resume recap) that must survive."""
     return inbox.start(typed_q, port, log=log,
                        on_control=make_control_handler(loop, brain))
 
@@ -974,6 +980,11 @@ async def amain():
                       resume_id=resume_id)
     floor.brain = brain
     floor_task: asyncio.Task | None = None
+    # A prompt file left by a crash is stale (nothing is waiting after a
+    # restart): clear it BEFORE the heartbeat starts, so no face ever
+    # shows a phantom prompt beside a live heartbeat, and before the
+    # brain connects and can raise a real one through the gate.
+    signals.permission_cleared()
     # The bus heartbeat (.voice_heartbeat, every ~2 s) starts NOW, on
     # this loop, so the face reads LINK LIVE from the first second of
     # boot and LOST the moment this process dies or the loop wedges.
@@ -1343,6 +1354,11 @@ async def amain():
             done, _ = await asyncio.wait(
                 waiters, return_when=asyncio.FIRST_COMPLETED)
             if typed_fut in done:
+                # TRUST BOUNDARY: typed_q carries InboxText for lines that
+                # came over the inbox, and that TYPE is how handle() knows
+                # inbox text may never answer a prompt. Never transform the
+                # text (strip, lower, str()) before handle() — it would
+                # launder inbox text into terminal text.
                 text = typed_fut.result(); typed_fut = None
                 if text and not await handle(text):
                     return

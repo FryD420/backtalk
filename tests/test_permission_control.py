@@ -26,6 +26,11 @@ Asserts:
      typed "yes" from the GUI is talking over the question (a silent
      deny, the words go on as a turn); a plain "yes" (terminal, voice)
      still approves; an inbox quit phrase still denies
+ 12. an ask raised while a background turn is open publishes from_bg
+     True, and a Deny by control ends it
+ 13. the live bus file was never written: the scratch file never
+     appeared, and the real signals_dir/.voice_permission is exactly as
+     it was before the test ran
 
 Run:  .venv/Scripts/python tests/test_permission_control.py
 """
@@ -40,8 +45,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import fakes  # noqa: E402,F401
-from fakes import (FakeClient, FakeMouth, Unspoken,  # noqa: E402
-                   check_factory, message_start, result, text)
+from fakes import (FakeClient, FakeMouth, NOTIF, Unspoken,  # noqa: E402
+                   check_factory, message_start, result, task_done,
+                   task_started, text)
 
 import backtalk.brain as brain_mod  # noqa: E402
 import backtalk.main as main  # noqa: E402
@@ -49,8 +55,23 @@ from backtalk import inbox  # noqa: E402
 from backtalk.floor import Floor  # noqa: E402
 
 # the bus file goes to a scratch folder, never the live .voice_permission
-main.signals._PERMISSION_FILE = os.path.join(tempfile.mkdtemp(),
-                                             ".voice_permission")
+# (whose state is noted first, so check 13 can prove it was left alone)
+LIVE_PERMISSION = main.signals._PERMISSION_FILE
+
+
+def live_state():
+    try:
+        st = os.stat(LIVE_PERMISSION)
+        return (st.st_size, st.st_mtime_ns)
+    except FileNotFoundError:
+        return None
+
+
+LIVE_BEFORE = live_state()
+SCRATCH = tempfile.mkdtemp()
+main.signals._PERMISSION_FILE = os.path.join(SCRATCH, ".voice_permission")
+# scenario 12's background news is heard: never the live .voice_heard
+main.signals._HEARD_FILE = os.path.join(SCRATCH, ".voice_heard")
 
 # recorders instead of the bus
 published: list = []
@@ -332,8 +353,32 @@ async def scenario():
               route("yes", None) is False
               and route(inbox_text("yes"), None) is False)
 
-    check("the live bus file was never written",
+    # ---- 12. a background turn's ask says so
+    c = FakeClient.instances[-1]
+    c.push(task_started("t1", "Ship the release", "local_agent"),
+           task_done("t1"), message_start(),
+           text("The release agent is done. Pushing the tag now."))
+    await pump_until(floor, mouth, lambda: b.open_origin == "bg")
+    check("12. the open turn is background", b.open_origin == "bg")
+    n = len(published)
+    asking = await ask()
+    bg_pid = main._PERM["id"]
+    check("12. published once, from_bg True",
+          len(published) == n + 1 and published[-1][0] == bg_pid
+          and published[-1][4] is True)
+    check("12. deny by control applies",
+          main.apply_permission_control("deny", bg_pid) == (True, None))
+    res = await asyncio.wait_for(asking, 2)
+    check("12. -> PermissionResultDeny",
+          type(res).__name__ == "PermissionResultDeny")
+    c.push(result(origin=NOTIF))
+    await pump_until(floor, mouth, lambda: b.open_origin is None)
+
+    # ---- 13. the writers above are recorders; prove the disk agrees
+    check("13. the scratch bus file never appeared",
           not os.path.exists(main.signals._PERMISSION_FILE))
+    check("13. the real .voice_permission is untouched",
+          live_state() == LIVE_BEFORE)
 
     FakeClient.on_query = None
     await b.stop()

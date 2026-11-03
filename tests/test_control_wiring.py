@@ -8,12 +8,19 @@ Asserts:
   1. stop routes to brain.stop_task with the id
   2. allow with nothing waiting is refused through the same path
   3. a wedged apply times out instead of hanging the inbox thread
-  4. boot clears a stale prompt, then starts the inbox with controls on
+  4. boot_controls only starts the inbox with controls on: it never
+     clears the prompt file (a real prompt raised by a background agent
+     during the resume recap must survive it)
   5. port 0 still means off
+  6. amain clears a stale prompt left by a crash BEFORE the heartbeat
+     starts, so no face ever sees a phantom prompt beside a live
+     heartbeat, and before the brain exists to call the gate
 
 Run:  .venv/Scripts/python tests/test_control_wiring.py
 """
+import ast
 import asyncio
+import inspect
 import json
 import os
 import queue
@@ -95,14 +102,14 @@ async def scenario():
     finally:
         main.CONTROL_TIMEOUT_S = old
 
-    # 4: boot clears a stale prompt left by a crash, controls are on
+    # 4: boot_controls leaves the prompt file alone, controls are on
     main._PERM["fut"] = None
     main._PERM["id"] = None
     with open(main.signals._PERMISSION_FILE, "w") as f:
-        f.write('{"id": "p-stale"}')
+        f.write('{"id": "p-real"}')
     port = main.boot_controls(loop, b, queue.Queue(), free_port())
-    check("4. stale prompt removed at boot",
-          not os.path.exists(main.signals._PERMISSION_FILE))
+    check("4. boot_controls never clears the prompt file",
+          os.path.exists(main.signals._PERMISSION_FILE))
     check("4. controls are on",
           await asyncio.to_thread(
               send, port, {"control": {"action": "allow",
@@ -113,6 +120,25 @@ async def scenario():
 
 
 asyncio.run(scenario())
+
+
+def amain_call_lines(name):
+    """Line numbers, inside amain's own body, of calls to signals.<name>."""
+    tree = ast.parse(inspect.getsource(main))
+    fn = next(n for n in ast.walk(tree)
+              if isinstance(n, ast.AsyncFunctionDef) and n.name == "amain")
+    return sorted(n.lineno for n in ast.walk(fn)
+                  if isinstance(n, ast.Call)
+                  and isinstance(n.func, ast.Attribute)
+                  and n.func.attr == name
+                  and isinstance(n.func.value, ast.Name)
+                  and n.func.value.id == "signals")
+
+
+cleared = amain_call_lines("permission_cleared")
+beats = amain_call_lines("heartbeat_start")
+check("6. amain clears the stale prompt before the heartbeat starts",
+      bool(cleared) and bool(beats) and cleared[0] < beats[0])
 
 if failures:
     print("FAILED:", failures)

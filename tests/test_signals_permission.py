@@ -15,6 +15,9 @@ Asserts:
   5. clearing with no id removes whatever is there
   6. a clean exit (heartbeat_stop) removes a waiting prompt
   7. like every bus write, it never raises (an unwritable path)
+  8. a leftover .voice_permission.tmp (a write that died between the
+     temp file and the replace) goes with the boot clear and the clean
+     exit too
 
 Every path is redirected into a temp folder BEFORE any write, so this
 never touches the live bus files.
@@ -71,11 +74,25 @@ def main():
     check("6. a clean exit removes a waiting prompt",
           not os.path.exists(path))
 
+    stray = path + ".tmp"
+    with open(stray, "w", encoding="utf-8") as f:
+        f.write("{")
+    signals.permission_cleared()
+    check("8. the boot clear removes a leftover temp file",
+          not os.path.exists(stray))
+    with open(stray, "w", encoding="utf-8") as f:
+        f.write("{")
+    signals.heartbeat_stop()
+    check("8. a clean exit removes a leftover temp file",
+          not os.path.exists(stray))
+
     signals._PERMISSION_FILE = os.path.join(tmp, "no", "such", "dir",
                                             ".voice_permission")
     try:
         signals.permission_waiting("p-e", "Bash", "w", "d", False)
         signals.permission_cleared("p-e")
+        signals.permission_cleared()
+        signals.heartbeat_stop()
         ok = True
     except Exception:
         ok = False
