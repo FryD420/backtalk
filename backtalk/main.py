@@ -871,6 +871,16 @@ class Turns:
         self.ask(text)
         return "sent"
 
+    async def relay(self, text):
+        """An approved guest request (RelayedText): a turn, and nothing
+        else. Never a stop, never a console verb; it mutes a reply in
+        progress and denies a pending ask exactly like typed text."""
+        self._stop_at = None
+        await self.takeover("superseded")
+        _deny_pending()
+        self.ask(text)
+        return "sent"
+
 
 # Inbox controls (the phone's Allow / Deny / Stop buttons) apply on the
 # event loop, not on the inbox's worker thread, and never go through
@@ -898,6 +908,71 @@ class RelayedText(inbox.InboxText):
     never answer a prompt; handle() also skips quit and console routing
     for this type."""
     __slots__ = ()
+
+
+CALL_SOURCES = ("local", "call")
+
+
+def make_handler(turns, floor, mouth, run_console, end_call=None):
+    """handle(text, spoke_from=None, source="local") for amain, lifted
+    out so the routing runs in a test. source "local" is the key, the
+    terminal, the open mic and the inbox: today's behaviour exactly.
+    source "call" is a VERIFIED utterance on a phone call (callroute
+    decides that first): the same path, except a quit phrase ends the
+    call (end_call) and returns True; it never shuts the voice line.
+    A RelayedText (a guest request Joe approved by tap) skips prompt
+    routing, the confirm branch, the quit check and the console: it is
+    only ever a turn."""
+    async def handle(text: str, spoke_from: float | None = None,
+                     source: str = "local") -> bool:
+        """Process one utterance; returns False on quit. spoke_from is
+        when the utterance STARTED (the PTT press), so an answer can be
+        told apart from speech that began before the ask even existed."""
+        if source not in CALL_SOURCES:
+            raise ValueError(f"unknown utterance source {source!r}")
+        log(f"[you]    {text}")
+        if isinstance(text, RelayedText):
+            await turns.relay(text)
+            return True
+        if _route_pending_answer(text, spoke_from):
+            return True
+        # A pending auto-approve confirm owns it too, for two minutes;
+        # after that it expires and speech flows normally again.
+        verb = None
+        if _CONFIRM["verb"]:
+            pend, _CONFIRM["verb"] = _CONFIRM["verb"], None
+            expired = time.monotonic() - _CONFIRM["at"] > 120
+            if not expired and _norm_speech(text) in (
+                    "confirm", "confirmed", "yes confirm",
+                    "yes confirmed"):
+                verb = pend + ":confirmed"
+            elif not expired and not any(q in text.lower()
+                                         for q in QUIT_PHRASES):
+                mouth.say("Staying as we are.")
+                return True
+        if any(q in text.lower() for q in QUIT_PHRASES):
+            if source == "call":
+                # A call is not the voice line: hang up the call only.
+                log("[call] quit phrase on the call: ending the call")
+                if end_call is None:
+                    log("[call] no call to end")
+                else:
+                    end_call()
+                return True
+            if turns.busy:
+                turns.speak_task.cancel("shutdown")
+            # held and queued text goes to .voice_unspoken ("shutdown")
+            # before the sign-off line, and no news may follow it
+            floor.shutdown()
+            mouth.say(CFG["signoff"])
+            mouth.wait_done(timeout=15)
+            return False
+        # Everything else: an explicit stop, a console verb, or words for
+        # the agent. Talking over a reply mutes it and sends the words
+        # into the open turn; it never interrupts the CLI (Turns).
+        await turns.submit(text, verb, run_console)
+        return True
+    return handle
 
 
 def _apply_guest_answer(ctl, typed_q):
@@ -1319,41 +1394,7 @@ async def amain():
                 mouth.say(say_after)
         signals.set_state("idle")
 
-    async def handle(text: str, spoke_from: float | None = None) -> bool:
-        """Process one utterance; returns False on quit. spoke_from is
-        when the utterance STARTED (the PTT press), so an answer can be
-        told apart from speech that began before the ask even existed."""
-        log(f"[you]    {text}")
-        if _route_pending_answer(text, spoke_from):
-            return True
-        # A pending auto-approve confirm owns it too, for two minutes;
-        # after that it expires and speech flows normally again.
-        verb = None
-        if _CONFIRM["verb"]:
-            pend, _CONFIRM["verb"] = _CONFIRM["verb"], None
-            expired = time.monotonic() - _CONFIRM["at"] > 120
-            if not expired and _norm_speech(text) in (
-                    "confirm", "confirmed", "yes confirm",
-                    "yes confirmed"):
-                verb = pend + ":confirmed"
-            elif not expired and not any(q in text.lower()
-                                         for q in QUIT_PHRASES):
-                mouth.say("Staying as we are.")
-                return True
-        if any(q in text.lower() for q in QUIT_PHRASES):
-            if turns.busy:
-                turns.speak_task.cancel("shutdown")
-            # held and queued text goes to .voice_unspoken ("shutdown")
-            # before the sign-off line, and no news may follow it
-            floor.shutdown()
-            mouth.say(CFG["signoff"])
-            mouth.wait_done(timeout=15)
-            return False
-        # Everything else: an explicit stop, a console verb, or words for
-        # the agent. Talking over a reply mutes it and sends the words
-        # into the open turn; it never interrupts the CLI (Turns).
-        await turns.submit(text, verb, run_console)
-        return True
+    handle = make_handler(turns, floor, mouth, run_console)
 
     try:
         # ONE loop, two mic modes, switchable live (_MIC). The talk key
