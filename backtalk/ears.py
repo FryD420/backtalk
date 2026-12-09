@@ -164,7 +164,7 @@ def _reopen_after_device_change(opts):
     perfectly healthy and simply never hears another word.
 
     Rebuilding refreshes the list. It also closes every open stream, the
-    speaking one included, which is why Mouth._get_out rebuilds a stream
+    speaking one included, which is why PcSink._get_out rebuilds a stream
     it finds dead rather than trusting the one it is holding. Do not
     remove that guard without removing this.
     """

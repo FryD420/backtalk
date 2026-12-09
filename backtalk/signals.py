@@ -48,6 +48,9 @@ is the whole integration surface:
   .voice_guest_feed   JSON lines {ts, who, text}: the call's guest
                       conversation; emptied at each call start, newest
                       200 lines kept
+  .voice_voiceprint   JSON {ts, enrolled, model, desk_samples,
+                      car_samples, window}: the voiceprint's status,
+                      never the vector
 
 Written to signals_dir (default: the repo root). Visualizers built on
 this contract just work. The heartbeat and activity files are how a face
@@ -94,6 +97,7 @@ _GUEST_FEED_FILE = os.path.join(_DIR, ".voice_guest_feed")
 _GUEST_FEED_KEEP_LINES = 200
 _CALL_FILE = os.path.join(_DIR, ".voice_call")
 _KID_MODE_FILE = os.path.join(_DIR, ".voice_kid_mode")
+_VOICEPRINT_FILE = os.path.join(_DIR, ".voice_voiceprint")
 
 _BH = CFG.get("barehands_state_dir") or ""
 _BH_STATE = os.path.join(_BH, "state") if _BH else ""
@@ -432,6 +436,30 @@ def kid_mode_cleared():
     _clear_guarded(_KID_MODE_FILE, None)
 
 
+def voiceprint_status(rec: dict):
+    """The voiceprint's status, never its vector: {ts, enrolled, model,
+    desk_samples, car_samples, window}. Only those keys are copied, so a
+    record carrying centroids can never leak one onto the bus. Atomic.
+    Never raises."""
+    try:
+        win = rec.get("window")
+        if isinstance(win, dict):
+            win = {"stage": str(win.get("stage")),
+                   "until": float(win.get("until"))}
+        else:
+            win = None
+        model = rec.get("model")
+        _write_atomic(_VOICEPRINT_FILE, {
+            "ts": time.time(),
+            "enrolled": rec.get("enrolled") is True,
+            "model": None if model is None else str(model),
+            "desk_samples": int(rec.get("desk_samples") or 0),
+            "car_samples": int(rec.get("car_samples") or 0),
+            "window": win})
+    except Exception:
+        pass
+
+
 _rate_limits: dict = {}
 
 
@@ -583,7 +611,8 @@ def heartbeat_stop():
                  _PERMISSION_FILE + ".tmp", _GUEST_REQUEST_FILE,
                  _GUEST_REQUEST_FILE + ".tmp", _CALL_FILE,
                  _CALL_FILE + ".tmp", _KID_MODE_FILE,
-                 _KID_MODE_FILE + ".tmp"):
+                 _KID_MODE_FILE + ".tmp", _VOICEPRINT_FILE,
+                 _VOICEPRINT_FILE + ".tmp"):
         try:
             os.remove(path)
         except OSError:

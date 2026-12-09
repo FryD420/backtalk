@@ -262,6 +262,33 @@ DEFAULTS = {
     # versions): a question asked during a background turn waits at most
     # this long for that turn to end before it is sent anyway.
     "fg_hold_s": 20,
+    # THE PHONE LINE: a loopback TCP port the desktop GUI relays a phone
+    # call into (127.0.0.1 only). 0 = off, the default.
+    "phone_line_port": 0,
+    # Barge-in on a phone call (talking over a reply mutes it). Off until
+    # it has been measured in the car: a weak echo canceller would let
+    # the reply interrupt itself.
+    "phone_barge_in": False,
+    # VOICE ID. Every phone utterance is scored against the owner's
+    # voiceprint: an embedding (numbers only, never audio), stored
+    # OUTSIDE every git repo. "" means the per-user default:
+    # %LOCALAPPDATA%acktalkoiceprint.json on Windows,
+    # ~/.local/share/backtalk/voiceprint.json elsewhere.
+    "voiceprint_path": "",
+    # Cosine cut-offs against the voiceprint. At or above accept is a
+    # match; below reject is no_match; in between is unsure, and unsure
+    # counts as NOT the owner (fail closed). Deliberately strict starting
+    # values, chosen without a desk measurement: WeSpeaker publishes EER
+    # (ResNet34, VoxCeleb1-O, about 0.7 to 0.9 %) but no fixed threshold,
+    # because its recipe scores with mean subtraction and AS-Norm. So
+    # 0.70 is a deliberately high bar, not a measured one: anything that
+    # is not clearly close to the centroid comes back unsure. Every score
+    # is logged as a number; tune these from the log (the car test).
+    "voiceid_accept": 0.70,
+    "voiceid_reject": 0.40,
+    # Less speech than this (seconds of VAD speech, pre-roll included)
+    # is too short to score: unsure.
+    "voiceid_min_speech_s": 1.0,
 }
 
 # The spoken-delivery discipline — the MEDIUM half of what used to be a
@@ -331,6 +358,13 @@ def _expand(p: str) -> str:
     return out
 
 
+def _default_voiceprint_path() -> str:
+    """Beside backtalk's other per-user state, outside every git repo."""
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(
+        os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, "backtalk", "voiceprint.json")
+
+
 def load() -> dict:
     cfg = json.loads(json.dumps(DEFAULTS))          # deep copy
     for path in (CONFIG_PATH, LOCAL_CONFIG_PATH):
@@ -350,6 +384,8 @@ def load() -> dict:
     cfg["extra_dirs"] = [_expand(d) for d in cfg.get("extra_dirs", [])]
     cfg["signals_dir"] = _expand(cfg.get("signals_dir", "")) or str(REPO)
     cfg["barehands_state_dir"] = _expand(cfg.get("barehands_state_dir", ""))
+    cfg["voiceprint_path"] = (_expand(cfg.get("voiceprint_path") or "")
+                              or _default_voiceprint_path())
     thinking = _expand(cfg.get("thinking_sound", ""))
     if thinking and not os.path.isabs(thinking):
         thinking = str(REPO / thinking)
