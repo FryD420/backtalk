@@ -72,17 +72,28 @@ class FakeGuestClient:
         self.interrupts = 0
         FakeGuestClient.instances.append(self)
 
+    fail_connect = False           # class-wide: the next connect raises
+    fail_query = None              # an exception the next query raises
+    fail_interrupt = False
+
     async def connect(self):
+        if FakeGuestClient.fail_connect:
+            raise RuntimeError("CLI would not start")
         self.connected = True
 
     async def disconnect(self):
         self.connected = False
 
     async def query(self, prompt):
+        if self.fail_query is not None:
+            e, self.fail_query = self.fail_query, None
+            raise e
         self.sent.append(prompt)
 
     async def interrupt(self):
         self.interrupts += 1
+        if self.fail_interrupt:
+            raise RuntimeError("the session is gone")
 
     async def receive_response(self):
         for f in self.frames:
@@ -155,8 +166,97 @@ async def lifecycle():
     check("a second stop() is harmless", True)
 
 
+async def review_fixes(cfg_dir):
+    G.ClaudeSDKClient = FakeGuestClient
+
+    # fix 1: closing AFTER the ResultMessage was read is not a dirty turn
+    b = G.GuestBrain(model="m")
+    await b.start()
+    c = FakeGuestClient.instances[-1]
+    c.frames = [delta("One. Two"), result()]     # "Two" comes post-loop
+    agen = b.ask_stream("count")
+    got = [await agen.__anext__(), await agen.__anext__()]
+    await agen.aclose()                          # closed at the tail yield
+    c.frames = [delta("Three. "), result()]
+    out = [s async for s in b.ask_stream("more")]
+    check("fix1: a close after the result needs no drain (no interrupt)",
+          got == ["One.", "Two"] and c.interrupts == 0 and out == ["Three."])
+
+    # fix 1: cancelled inside query(), before anything was sent
+    c.fail_query = asyncio.CancelledError()
+    try:
+        async for _ in b.ask_stream("lost"):
+            pass
+    except asyncio.CancelledError:
+        pass
+    c.frames = [delta("Four. "), result()]
+    out = [s async for s in b.ask_stream("again")]
+    check("fix1: a cancel before the query was sent needs no drain",
+          c.interrupts == 0 and out == ["Four."])
+
+    # fix 2: a drain whose restart fails still speaks the sorry line
+    c.frames = [delta("Long story. "), delta("More. "), result()]
+    agen = b.ask_stream("story")
+    await agen.__anext__()                       # mid-turn, result unread
+    await agen.aclose()
+    c.fail_interrupt = True                      # drain fails ...
+    FakeGuestClient.fail_connect = True          # ... and so does restart
+    try:
+        out = [s async for s in b.ask_stream("hello?")]
+        raised = None
+    except Exception as e:
+        out, raised = [], e
+    FakeGuestClient.fail_connect = False
+    check("fix2: a failed restart in the drain is spoken, not raised",
+          raised is None and out == [G._SORRY])
+    out = [s async for s in b.ask_stream("hi")]
+    check("fix2: the next ask builds a fresh session",
+          b.cwd is not None and FakeGuestClient.instances[-1].connected)
+    await b.stop()
+
+    # fix 2: a failed first start is spoken too
+    FakeGuestClient.fail_connect = True
+    b = G.GuestBrain(model="m")
+    try:
+        out = [s async for s in b.ask_stream("hi")]
+        raised = None
+    except Exception as e:
+        out, raised = [], e
+    FakeGuestClient.fail_connect = False
+    check("fix2: a failed start inside ask_stream is spoken, not raised",
+          raised is None and out == [G._SORRY])
+    await b.stop()
+
+    # fix 4: the slug is the CLI's own: every non-alphanumeric -> "-"
+    check("fix4: slug of a Windows temp path",
+          G._project_slug(r"C:\Users\a b\AppData\Local\Temp\backtalk-guest-x_1")
+          == "C--Users-a-b-AppData-Local-Temp-backtalk-guest-x-1")
+    check("fix4: a slug past 200 chars is refused (the CLI adds a hash)",
+          G._project_slug("C:/" + "a" * 300) is None)
+
+    # fix 4: stop() deletes ONLY this guest's projects folder
+    b = G.GuestBrain(model="m")
+    await b.start()
+    projects = Path(cfg_dir, "projects")
+    mine = projects / G._project_slug(b.cwd)
+    other = projects / G._project_slug(b.cwd + "x")   # a near-miss sibling
+    live = projects / "E--my-agent"
+    for d in (mine, other, live):
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "s.jsonl").write_text("{}", encoding="utf-8")
+    await b.stop()
+    check("fix4: stop() removes this guest's transcript folder",
+          not mine.exists())
+    check("fix4: ...and nothing else under projects",
+          other.exists() and live.exists())
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="guest-test-")
+    # every transcript-folder delete in this test lands in a throwaway
+    # config dir, never the real ~/.claude
+    cfg_dir = tempfile.mkdtemp(prefix="guest-test-cfg-")
+    os.environ["CLAUDE_CONFIG_DIR"] = cfg_dir
     try:
         opts = G.guest_options(tmp, "m")
         cmd = build_cmd(opts)
@@ -227,8 +327,10 @@ def main():
               G.GUEST_PROMPT == EXPECTED_PROMPT)
 
         asyncio.run(lifecycle())
+        asyncio.run(review_fixes(cfg_dir))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(cfg_dir, ignore_errors=True)
 
     print()
     if failures:

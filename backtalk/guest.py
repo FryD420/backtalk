@@ -28,8 +28,11 @@ turn. It never writes the bus: no tool runs, so there is no activity
 line to set or clear.
 """
 import asyncio
+import os
+import re
 import shutil
 import tempfile
+from pathlib import Path
 
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
 from claude_agent_sdk.types import PermissionResultDeny
@@ -56,6 +59,38 @@ _SORRY = "Sorry, I lost my train of thought. Could you say that again?"
 
 # How long a new turn waits for the tail of a cancelled one to finish.
 _DRAIN_S = 15.0
+
+# The CLI keeps every session's transcript under
+# <config dir>/projects/<slug of the cwd>/. A guest's words must not
+# outlive the call, so stop() deletes this guest's folder (and ONLY that
+# one). --no-session-persistence would be cleaner, but CLI 2.1.294's help
+# says it "only works with --print" and the SDK never passes --print, so
+# it is unverified for this mode (2026-12-09).
+# The slug rule is the CLI's own (read from the bundled 2.1.294 binary):
+# e.replace(/[^a-zA-Z0-9]/g, "-"), and past 200 chars it is cut and a
+# hash appended. We never reimplement that hash: past 200, delete nothing.
+_SLUG_MAX = 200
+
+
+def _project_slug(path: str) -> str | None:
+    slug = re.sub(r"[^a-zA-Z0-9]", "-", path)
+    return slug if len(slug) <= _SLUG_MAX else None
+
+
+def _forget_transcripts(cwd: str) -> None:
+    """Delete this guest's session folder under the CLI's projects dir.
+    Only a folder whose slug comes from THIS guest's own backtalk-guest-
+    temp cwd, directly under projects/; never anything else."""
+    base = Path(os.environ.get("CLAUDE_CONFIG_DIR")
+                or Path.home() / ".claude") / "projects"
+    for p in {cwd, os.path.realpath(cwd)}:
+        slug = _project_slug(p)
+        if not slug or "backtalk-guest-" not in slug:
+            continue
+        target = base / slug
+        if target.parent == base and target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+            log("[guest] guest transcript deleted")
 
 
 async def deny_all(tool, tool_input, ctx) -> PermissionResultDeny:
@@ -100,6 +135,7 @@ class GuestBrain:
         self._client = None
         self._turn_open = False
         self._dirty = False             # a cancelled turn may still stream
+        self._got_result = False        # this turn's ResultMessage was read
         self._lock = asyncio.Lock()
 
     @property
@@ -127,9 +163,11 @@ class GuestBrain:
             except Exception as e:
                 log(f"[guest] disconnect failed: {e!r}"[:200])
         if self.cwd:
+            _forget_transcripts(self.cwd)
             shutil.rmtree(self.cwd, ignore_errors=True)
             self.cwd = None
         self._turn_open = False
+        self._dirty = False
 
     async def _read_turn(self):
         """The ONLY place the guest reads its pipe: one turn's frames, to
@@ -137,6 +175,8 @@ class GuestBrain:
         so two iterators are never open on the guest client at once.
         (tests/test_pipe_reader.py allows this one method by name.)"""
         async for msg in self._client.receive_response():
+            if type(msg).__name__ == "ResultMessage":
+                self._got_result = True
             yield msg
 
     async def _drain(self) -> None:
@@ -160,16 +200,22 @@ class GuestBrain:
     async def ask_stream(self, text: str):
         """Yield complete sentences of the guest's answer."""
         async with self._lock:
-            if self._client is None:
-                await self.start()
-            if self._dirty:
-                await self._drain()
-            self._turn_open = True
             buf = ""
             said = 0
             whole = []                  # AssistantMessage text, a fallback
+            sent = False
+            self._got_result = False
             try:
+                # inside the try: a failed (re)start is spoken as _SORRY,
+                # never raised into speak_reply
+                if self._client is None:
+                    await self.start()
+                if self._dirty:
+                    await self._drain()
+                self._got_result = False
+                self._turn_open = True
                 await self._client.query(text)
+                sent = True
                 async for msg in self._read_turn():
                     kind = type(msg).__name__
                     if getattr(msg, "parent_tool_use_id", None) is not None:
@@ -214,13 +260,15 @@ class GuestBrain:
                         if s.strip():
                             yield s.strip()
             except (asyncio.CancelledError, GeneratorExit):
-                # cancelled, or the caller stopped reading: the CLI turn
-                # may still be streaming; the next ask drains it first
-                self._dirty = True
+                # cancelled, or the caller stopped reading. Only a turn
+                # that was sent and whose ResultMessage is still unread can
+                # still be streaming; anything else needs no drain (a
+                # spurious one waits _DRAIN_S for a result that never comes)
+                self._dirty = sent and not self._got_result
                 raise
             except Exception as e:
                 log(f"[guest] turn failed: {e!r}"[:200])
-                self._dirty = True
+                self._dirty = sent and not self._got_result
                 yield _SORRY
             finally:
                 self._turn_open = False
