@@ -17,5 +17,10 @@
   "background_max_sentences": 4,
   "background_backlog": 3,
   "background_hold_max_s": 600,
-  "fg_hold_s": 20
+  "fg_hold_s": 20,
+  "phone_line_port": 0,
+  "phone_barge_in": false,
+  "voiceid_accept": 0.70,
+  "voiceid_reject": 0.40,
+  "voiceid_min_speech_s": 1.0
 }

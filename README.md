@@ -18,6 +18,7 @@ The hearing and the voice run local: free, offline models on your machine, no vo
 - **The voice console.** Session control by voice, so you never go back to the keyboard: "clear the session", "compact the session", "switch to the deep model" / "back to the fast model", "set effort to low" (or medium, high, max; this one saves itself as your default), "usage report", "go hands free" / "push to talk mode" for the microphone, "stop asking for permission" / "start asking again" for approvals, and "bring back the last conversation" when a launch tells you it let an old one go. Exact phrases, spoken alone. (Credit where due: this grew out of a community member's own build shared in the Discord.)
 - **It can pick up where it left off.** Set `"resume_last_session": true` in the config and every launch reattaches to your previous conversation instead of starting cold, so closing the window (or a crash) stops costing you the thread. On a reattached launch the agent opens by saying where you left off and asking whether to continue or start fresh; say "start fresh" (or "clear the session") to start over, or just keep talking. A conversation that has gone cold (older than four hours) is NOT replayed, because a cold replay of a big transcript is the most expensive request the launch can make and it can hang the whole thing; instead the agent starts fresh and says so out loud, and "bring back the last conversation" pulls the dropped one back if you wanted it after all. Off by default. And the built-in voice has a pace dial: `"speed"` in the config, 1.0 native, 1.15 brisker. (Credit where due: both grew out of a community proposal by aram-cloudstak.)
 - **Background work never answers the wrong question.** Your agent can start background agents and jobs, and when one finishes it wakes the agent up. One reader owns the conversation's message stream and ties every answer to the question it belongs to, so a job's report never comes back as the reply to whatever you asked next. What happens to that news is your call with `"background_speech"`: `"off"` (the default) writes it down instead of saying it, `"idle"` says it when nothing else is playing ("Heads up. The build agent just finished."), and `"interrupt"` also cuts into a reply at the end of a sentence, gives the news, and picks the reply back up. It never talks over you while you hold the key, and anything it doesn't say lands in `.voice_unspoken` for a face to show.
+- **A phone line, with voice ID.** Optional and off by default. A companion program on the same machine can relay a phone call into the one live session over a loopback-only socket (`phone_line_port`), so you talk to the same agent from a car with the screen off. Every utterance on the call is checked against your voiceprint; only your verified voice can make the agent do anything. See "The phone line" below.
 - **Music ducks while it speaks** (Spotify, macOS) and comes back up after.
 - **It thinks out loud.** While the agent works, you hear the processing sound from my videos, so a pause never reads as a dead line. Silence it with `"thinking_sound": ""` in the config.
 
@@ -57,7 +58,7 @@ Two engines, and the setup wizard offers you both instead of quietly defaulting.
 
 ## Give it a face (optional)
 
-backtalk writes tiny state files while it listens, thinks, and speaks, so anything can watch them and react in real time: `.voice_state`, `.voice_waveform`, `.voice_loading_pid`, plus `.voice_heartbeat` (unix time, rewritten every ~2 s while backtalk is alive — stale means dead or hung) and `.voice_activity` (JSON `{ts, turn_started, line}` naming what the agent is doing mid-turn, e.g. `Read: foo.py`; deleted when the turn ends), and `.voice_unspoken` (JSON lines `{ts, origin, reason, what, partial, text}`: agent text that was not spoken, such as background news while `background_speech` is off or the rest of a reply you cut off; trimmed to its newest 200 lines past 256 KB), and `.voice_heard` (JSON lines `{ts, task_id, label}`: one per background task whose news was spoken to the end; nothing for news that was cut off, capped, or never spoken. `task_id` is the CLI's task id, which for a background agent is its agent id, so a dashboard can match it to the agent's transcript; trimmed to its newest 500 lines past 64 KB), and `.voice_permission` (JSON `{ts, id, tool, what, detail, from_bg}`: the permission question that is waiting for an answer right now. It exists only while a prompt waits, and it is removed when the prompt is answered, times out, or is talked or typed over, and when backtalk exits cleanly. A leftover from a crash is cleared at the next start, before the heartbeat begins and before anything can ask a new question, so a screen never mistakes it for a live one. `id` is the prompt id a screen sends back with an Allow or Deny). All in `signals_dir`.
+backtalk writes tiny state files while it listens, thinks, and speaks, so anything can watch them and react in real time: `.voice_state`, `.voice_waveform`, `.voice_loading_pid`, plus `.voice_heartbeat` (unix time, rewritten every ~2 s while backtalk is alive — stale means dead or hung) and `.voice_activity` (JSON `{ts, turn_started, line}` naming what the agent is doing mid-turn, e.g. `Read: foo.py`; deleted when the turn ends), and `.voice_unspoken` (JSON lines `{ts, origin, reason, what, partial, text}`: agent text that was not spoken, such as background news while `background_speech` is off or the rest of a reply you cut off; trimmed to its newest 200 lines past 256 KB), and `.voice_heard` (JSON lines `{ts, task_id, label}`: one per background task whose news was spoken to the end; nothing for news that was cut off, capped, or never spoken. `task_id` is the CLI's task id, which for a background agent is its agent id, so a dashboard can match it to the agent's transcript; trimmed to its newest 500 lines past 64 KB), and `.voice_permission` (JSON `{ts, id, tool, what, detail, from_bg}`: the permission question that is waiting for an answer right now. It exists only while a prompt waits, and it is removed when the prompt is answered, times out, or is talked or typed over, and when backtalk exits cleanly. A leftover from a crash is cleared at the next start, before the heartbeat begins and before anything can ask a new question, so a screen never mistakes it for a live one. `id` is the prompt id a screen sends back with an Allow or Deny). All in `signals_dir`. The phone line adds five more, described under "The phone line": `.voice_call`, `.voice_guest_request`, `.voice_guest_feed`, `.voice_kid_mode` and `.voice_voiceprint`.
 
 - **[ai-visualizer](https://github.com/jaredrhod/ai-visualizer)** is the matching face: four full-screen visualizers, including the living circuit board from my videos. Point its `bus_dir` at this folder (or set `signals_dir` here to its folder) and it performs your actual conversation, idling, listening, thinking, and speaking along with the voice.
 - **[barehands](https://github.com/jaredrhod/barehands)**: point `barehands_state_dir` at its `state/` folder and the on-screen ring becomes your agent's face, breathing while idle, spinning while thinking, and pulsing with the voice while it talks.
@@ -138,6 +139,65 @@ just an EOF. A GUI that wants to hold a persistent socket open needs to
 detect the close and reconnect; there is no keepalive and no warning
 before the cut.
 
+## The phone line (optional)
+
+Set `phone_line_port` in `backtalk.json` (default `0`, which is off; e.g. `8797`) and the running voice session listens on `127.0.0.1:<port>`. A program you run on the same machine (a phone-call relay) connects there and carries one phone call into the SAME live session the microphone talks to: its audio is heard, transcribed and checked locally, and the reply is spoken back down the same socket. It never binds anything but loopback, closes any non-127 peer unread, and **takes one call at a time** (a new valid call replaces the live one). If the port is taken, the log says so and the voice line carries on with the phone off.
+
+**The wire format, in one paragraph.** Every message is a type byte, a 4-byte big-endian length (1 to 65536), then the payload. Type `0x01` is a UTF-8 JSON object (at most 4096 bytes); type `0x02` is a 4-byte big-endian sequence number followed by mono 16-bit little-endian PCM at 16000 Hz, both directions (2 to 19200 bytes of PCM per frame, an even count). The first message on a connection must be `{"call": "start", "device": "<name>"}`; anything else is refused and the socket closes. After that, `{"call": "end"}` hangs up, `{"enroll": "car"}` asks for the car enrollment stage, and the line answers `{"call": "ended", "reason": "..."}` when it closes. A bad frame ends the call. Sequence gaps on the uplink are logged as a count and never fatal. The comments at the top of `backtalk/phoneline.py` are the full contract; a relay should implement it from that text.
+
+**No audio of anyone is ever written to disk.** Not Joe's, not a guest's, not for debugging. Call audio lives in memory, becomes a transcript and an embedding, and is dropped.
+
+### Voice ID: who is speaking
+
+Every utterance on a call is scored against the owner's voiceprint before its words are used. The model is **WeSpeaker ResNet34** (VoxCeleb, the project's own ONNX export, Apache-2.0 licence), run on the CPU by `onnxruntime`. It is never committed and never downloaded for you: put `voxceleb_resnet34.onnx` in `%LOCALAPPDATA%\backtalk\models\wespeaker\` (`~/.local/share/backtalk/models/wespeaker/` elsewhere). The file is **sha256-pinned**: its hash is checked before it is loaded, and a missing or different file means there is no embedder, so every verdict comes back unsure. The pinned hash and source are at the top of `backtalk/voiceid.py`.
+
+Three verdicts, by cosine score against your voiceprint:
+
+- **match**: the score is at or above `voiceid_accept` (default `0.70`). It is you.
+- **no_match**: the score is below `voiceid_reject` (default `0.40`).
+- **unsure**: anything in between, or no voiceprint yet, or the model is missing, or the utterance is shorter than `voiceid_min_speech_s` (default `1.0` seconds of speech). **Unsure counts as NOT you** (fail closed).
+
+The starting values are deliberately strict and were set without a measurement of your voice or your car; `0.70` is a high bar, not a tuned one. Every score is logged as a number (`[voiceid] score=0.812 verdict=match`, never any audio), so you tune the two keys from the log after a real call. Voice ID is not anti-spoofing: a recording of your voice played back would pass.
+
+### Enrolling your voice
+
+Enrollment keeps numbers, never audio. It has two stages:
+
+1. **Desk.** Opened only from the desktop app's Settings (the `enroll_open` control, a 5-minute window); a phone can't start it. Over the call you say at least six full sentences (each 2 seconds or longer, 30 seconds in all). The embeddings are averaged into your voiceprint, which replaces any older one. A sample that doesn't sound like the rest is dropped and the window keeps collecting.
+2. **Car.** Started from the phone (`{"enroll": "car"}`), and only once a desk voiceprint exists. It adds an utterance only when that utterance already matches your desk voiceprint, so it can refine your print over the car's microphone but can never enroll a new voice.
+
+The voiceprint is **numbers only**, at `%LOCALAPPDATA%\backtalk\voiceprint.json` (`~/.local/share/backtalk/voiceprint.json` elsewhere; the `voiceprint_path` key overrides it), outside every git repo. It is biometric data: keep it out of backups you share.
+
+### Kid mode: a tap, never a voice
+
+Voice ID is always on. What happens to a voice that isn't yours depends on **kid mode**, switched only by a tap in the desktop app or the phone's call screen, never by anything spoken or typed, so nobody can say it off.
+
+- **Off (the default at the start of every call).** Every non-Joe voice, and anything unsure, is ignored completely. It is logged with an anonymous label and gets no reply, no mute and no brain.
+- **On.** A voice that isn't verified gets a locked-down guest chat: a separate session with no tools, no files, no CLAUDE.md, no memory and no vault, curse-free and kid-friendly. Any voice may mute playback ("stop"); console phrases, quit phrases and spoken "yes" from a non-Joe voice are dropped. If the guest asks for something to be done, the guest says it will pass it to the boss and a **guest request card** appears. Nothing runs until you tap Approve; then the exact words on the card go into the live session as a turn marked as relayed from a guest. Reject, a stale id and a second answer for the same card are refused.
+
+Other voices on a call are told apart in memory only and labelled in order of first speech, "Voice 1", "Voice 2", and so on, in the guest feed and the log. No profile, no name, no age guess; the labels are dropped at hang-up and restart at Voice 1 on the next call. Your voiceprint is the only one ever stored.
+
+Saying your quit phrase ("goodbye <name>") on a call, verified as you, **ends only the call**. The voice line keeps running.
+
+### The phone line's files and controls
+
+The state files, all in `signals_dir`:
+
+- `.voice_call`: JSON `{ts, device, started}` while a call is live; gone when it ends.
+- `.voice_guest_request`: JSON `{ts, id, transcript}` while a guest's request waits for your tap (one at a time; the id is `g-` and 12 hex characters).
+- `.voice_guest_feed`: JSON lines `{ts, who, text}`, the call's guest conversation. Emptied at each call start, newest 200 lines kept, and visible after the call ends until the next one starts.
+- `.voice_kid_mode`: the kid mode switch, while a call is live.
+- `.voice_voiceprint`: JSON `{ts, enrolled, model, desk_samples, car_samples, window}`, the voiceprint's status. Never the vector.
+
+The new inbox controls, sent exactly like `allow` and `deny` (the reply is `{"ok": true}` when applied):
+
+    {"control": {"action": "approve_guest", "request_id": "<id>"}}
+    {"control": {"action": "reject_guest", "request_id": "<id>"}}
+    {"control": {"action": "kid_mode", "on": true}}
+    {"control": {"action": "enroll_open", "window_id": "<id>"}}
+
+`kid_mode` takes a real JSON `true` or `false` (anything else is refused) and answers `"no call is live"` when there is no call. `enroll_open` is refused while a window is already open. Like every control, these carry the trust of your keyboard: only run software you trust on a machine with the inbox on.
+
 ## The fine print that matters
 
 - **Usage:** every spoken turn is a real Claude Code turn, so a long voice session uses your plan the same way a long typing session does. The config pins the fast model tier on purpose; it's most of the speed, and it's the lighter draw.
@@ -149,7 +209,7 @@ before the cut.
 
 ## Credits
 
-Speech recognition by [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (MIT) running [OpenAI Whisper](https://github.com/openai/whisper) models (MIT). Voice by [Kokoro](https://github.com/hexgrad/kokoro) (Apache 2.0) with [espeak-ng](https://github.com/espeak-ng/espeak-ng) (GPL-3.0, used as a system tool) for phonemization. Built on the [Claude Agent SDK](https://docs.claude.com/en/api/agent-sdk/overview).
+Speech recognition by [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (MIT) running [OpenAI Whisper](https://github.com/openai/whisper) models (MIT). Voice by [Kokoro](https://github.com/hexgrad/kokoro) (Apache 2.0) with [espeak-ng](https://github.com/espeak-ng/espeak-ng) (GPL-3.0, used as a system tool) for phonemization. Voice ID by [WeSpeaker](https://github.com/wenet-e2e/wespeaker) ResNet34 (Apache 2.0), run with [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT). Built on the [Claude Agent SDK](https://docs.claude.com/en/api/agent-sdk/overview).
 
 ## Updating
 
