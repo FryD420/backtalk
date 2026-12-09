@@ -71,6 +71,19 @@ check("7d. an unknown verdict fails closed (never Joe)",
       and route("clear the session", "maybe", Q) == "drop")
 
 
+def _safe_route(text, verdict):
+    try:
+        return route(text, verdict, Q)
+    except Exception as e:
+        return repr(e)
+
+
+check("7e. no text at all never raises (verified or not)",
+      _safe_route(None, "match") == "joe"
+      and _safe_route(None, "unsure") == "guest"
+      and _safe_route("", "no_match") == "guest")
+
+
 class FakeFloor:
     def __init__(self):
         self.shutdowns = 0

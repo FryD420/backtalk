@@ -25,18 +25,19 @@ _CONFIRM_WORDS = frozenset({"confirm", "confirmed", "yes confirm",
 
 def _has_quit(text, quit_phrases):
     """Same substring rule as handle()'s quit check."""
-    low = text.lower()
+    low = (text or "").lower()
     return any(q in low for q in quit_phrases)
 
 
 def route(text: str, verdict: Verdict, quit_phrases) -> Route:
+    text = text or ""            # no transcript is empty text, never a crash
     if verdict == "match":
         return "end_call" if _has_quit(text, quit_phrases) else "joe"
     # Unsure counts as NOT verified, and so does any verdict we do not
     # recognise: fail closed, never onto Joe's path.
     if main.is_stop_phrase(text):
         return "mute"
-    norm = main._norm_speech(text or "")
+    norm = main._norm_speech(text)
     if (_has_quit(text, quit_phrases)
             or main.console_match(text)
             or norm in main._YES
