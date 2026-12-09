@@ -905,6 +905,11 @@ CALL_SAY = {"fn": None}
 # control (a tap, never a voice) switches kid mode on it. None, or a
 # call that has ended, refuses the control.
 CURRENT_CALL = {"call": None}
+# Set by amain to the voiceid.Enrollment (Task 3.5). The enroll_open
+# control (desktop Settings, a tap: the privileged way in) opens a desk
+# window on it; no call needs to be live.
+ENROLLMENT = {"obj": None}
+ENROLL_WINDOW_S = 300
 
 
 class RelayedText(inbox.InboxText):
@@ -1009,6 +1014,18 @@ def _apply_guest_answer(ctl, typed_q):
     return ok, err
 
 
+async def _apply_enroll_open(ctl):
+    """Open a 5-minute desk enrollment window (Settings, never a voice):
+    the next call utterances become the voiceprint. Refused while one is
+    already open (voiceid.WINDOW_ALREADY_OPEN, wire contract)."""
+    enr = ENROLLMENT["obj"]
+    if enr is None:
+        return False, "voice ID is not running"
+    # off the loop: Enrollment's lock can be held across an embedding
+    return await asyncio.to_thread(enr.open, "desk", ctl.id,
+                                   ENROLL_WINDOW_S)
+
+
 async def apply_control(ctl, brain, typed_q=None):
     """Apply one inbox Control on the loop. Returns (applied, error);
     a refusal always carries an error string."""
@@ -1016,6 +1033,8 @@ async def apply_control(ctl, brain, typed_q=None):
         ok, err = _apply_guest_answer(ctl, typed_q)
     elif ctl.action == "kid_mode":
         ok, err = await _apply_kid_mode(ctl)
+    elif ctl.action == "enroll_open":
+        ok, err = await _apply_enroll_open(ctl)
     elif ctl.action in ("allow", "deny"):
         ok, err = apply_permission_control(ctl.action, ctl.id)
     elif ctl.action == "stop":
@@ -1102,13 +1121,19 @@ async def amain():
     # The PTT listener is built inside the main loop below, hence the
     # holder.
     ptt_ref: list = [None]
+    # The phone line (Task 3.5) is built further down, hence the holder
+    # too: a phone utterance being caught or transcribed has the floor,
+    # and background news waits while a call is live.
+    phone_ref: list = [None]
     floor = Floor(
         mouth,
         user_active=lambda: bool(
             (ptt_ref[0] is not None and ptt_ref[0].is_held())
-            or _MIC["btn"] or ears.in_utterance),
+            or _MIC["btn"] or ears.in_utterance
+            or (phone_ref[0] is not None and phone_ref[0].hearing_now())),
         perm_pending=lambda: (_PERM["fut"] is not None
-                              and not _PERM["fut"].done()))
+                              and not _PERM["fut"].done()),
+        news_hold=lambda: phone_ref[0] is not None and phone_ref[0].live)
     brain = WarmBrain(model=model,
                       can_use_tool=make_permission_gate(floor),
                       resume_id=resume_id)
@@ -1123,10 +1148,22 @@ async def amain():
     signals.guest_request_cleared()
     signals.call_cleared()
     signals.kid_mode_cleared()
+    # VOICE ID: the verifier and the enrollment window (numbers only,
+    # never audio; the model loads lazily on the first phone utterance).
+    # Its status file is republished NOW, before the heartbeat, so a
+    # dead process's window never shows beside a live heartbeat.
+    from backtalk import voiceid
+    verifier = voiceid.Verifier(voiceid.WeSpeakerEmbedder(),
+                                CFG["voiceprint_path"],
+                                CFG["voiceid_accept"], CFG["voiceid_reject"],
+                                CFG["voiceid_min_speech_s"])
+    enrollment = voiceid.Enrollment(verifier)
+    ENROLLMENT["obj"] = enrollment
+    enrollment.publish()
     # The bus heartbeat (.voice_heartbeat, every ~2 s) starts NOW, on
     # this loop, so the face reads LINK LIVE from the first second of
     # boot and LOST the moment this process dies or the loop wedges.
-    signals.heartbeat_start()
+    signals.heartbeat_start(on_tick=GUEST_REQUESTS.expire)
 
     mode = ("hands-free listening (the talk key still works)"
             if _MIC["mode"] == "open"
@@ -1414,6 +1451,23 @@ async def amain():
 
     handle = make_handler(turns, floor, mouth, run_console)
 
+    # THE PHONE LINE (config phone_line_port, 0 = off, the default): a
+    # call is a second ear and a second mouth, every utterance verified
+    # (backtalk/call.py, PhoneCalls). Off, nothing below changes.
+    phone = None
+    if int(CFG.get("phone_line_port") or 0) > 0:
+        from backtalk.call import PhoneCalls
+        phone = PhoneCalls(
+            CFG["phone_line_port"], mouth=mouth, floor=floor, turns=turns,
+            make_handle=lambda end_call: make_handler(
+                turns, floor, mouth, run_console, end_call=end_call),
+            verifier=verifier, enrollment=enrollment,
+            requests=GUEST_REQUESTS,
+            barge_in=bool(CFG.get("phone_barge_in")))
+        phone_ref[0] = phone
+        phone.start(asyncio.get_running_loop())
+    call_fut: asyncio.Future | None = None
+
     try:
         # ONE loop, two mic modes, switchable live (_MIC). The talk key
         # is constructed and honored in BOTH modes: in hands-free
@@ -1455,6 +1509,9 @@ async def amain():
                             gate=mic_gate,
                             abort=lambda: _MIC["gen"] != g)))
                 waiters.add(mic_fut)
+            if phone is not None:
+                call_fut = phone.waiter()
+                waiters.add(call_fut)
             done, _ = await asyncio.wait(
                 waiters, return_when=asyncio.FIRST_COMPLETED)
             if typed_fut in done:
@@ -1487,8 +1544,15 @@ async def amain():
                 mic_fut = None
                 if g != _MIC["gen"]:
                     continue             # captured before a switch
+                if text and phone is not None:
+                    phone.desk_turn(silence=True)   # replies on the PC
                 if text and not await handle(text):
                     return
+                continue
+            if call_fut is not None and call_fut in done:
+                # the phone call's ear (or its wake-up at a call start)
+                await phone.on_done(call_fut)
+                call_fut = None
                 continue
             if press_fut in done:
                 press_fut.result(); press_fut = None
@@ -1501,6 +1565,10 @@ async def amain():
                 # records the answer; otherwise everything goes quiet,
                 # news included (what was cut goes to .voice_unspoken).
                 turns.press(perm_wait)
+                if phone is not None:
+                    # a desk turn during a call replies on the PC speakers
+                    # (Joe, 2026-12-09); the call carries on
+                    phone.desk_turn()
                 signals.static_stop()            # button kills the static too
                 signals.set_state("listening")
                 mouth.ducker.speech_start()      # duck NOW, while you talk
@@ -1540,6 +1608,12 @@ async def amain():
         if turns.busy:
             turns.speak_task.cancel("shutdown")
         floor.shutdown()  # held/queued text -> .voice_unspoken ("shutdown")
+        if phone is not None:
+            try:
+                # ends a live call ("shutdown"), PC sink back
+                await phone.shutdown()
+            except Exception as e:
+                log(f"[call] shutdown failed: {e!r}"[:200])
         if floor_task is not None:
             floor_task.cancel()
         mouth.shutdown()  # restores the music on Ctrl-C / crash paths too

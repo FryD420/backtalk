@@ -241,7 +241,9 @@ def unspoken(origin: str, reason: str, text: str, what=None,
     origin is "fg" (an answer to something asked) or "bg" (a turn
     nobody asked for). reason is one of: interrupted, silenced, capped,
     backlog, too_old, no_text, rebuild, brain_lost, shutdown,
-    speech_off. partial marks the chunk that was playing when it was
+    speech_off, call_dropped (a phone call ended or its line was lost
+    while a reply to it was still playing or still coming: the rest is
+    written here, never replayed on the PC speakers). partial marks the chunk that was playing when it was
     cut. what is the background job's short label ("Build the
     APK", backtalk/jobs.py), when known.
 
@@ -582,6 +584,9 @@ _HEARTBEAT_INTERVAL = 2.0
 _hb_task: asyncio.Task | None = None
 _hb_thread: threading.Thread | None = None
 _hb_stop_evt = threading.Event()
+# Called on every beat (heartbeat_start's on_tick): housekeeping that
+# rides the pulse, e.g. expiring an unanswered guest request card.
+_hb_tick = {"fn": None}
 
 
 def _beat():
@@ -590,6 +595,12 @@ def _beat():
             f.write(f"{time.time():.2f}")
     except OSError:
         pass
+    fn = _hb_tick["fn"]
+    if fn is not None:
+        try:
+            fn()
+        except Exception:
+            pass
 
 
 async def _heartbeat_loop():
@@ -606,9 +617,12 @@ def _heartbeat_thread():
         _beat()
 
 
-def heartbeat_start():
-    """Start the pulse. Never raises; calling it twice is a no-op."""
+def heartbeat_start(on_tick=None):
+    """Start the pulse. Never raises; calling it twice is a no-op.
+    on_tick() runs on every beat (a failure is swallowed)."""
     global _hb_task, _hb_thread
+    if on_tick is not None:
+        _hb_tick["fn"] = on_tick
     if (_hb_task and not _hb_task.done()) or \
             (_hb_thread and _hb_thread.is_alive()):
         return
@@ -637,6 +651,7 @@ def heartbeat_stop():
     if _hb_thread is not None:
         _hb_stop_evt.set()
         _hb_thread = None
+    _hb_tick["fn"] = None
     for path in (_HEARTBEAT_FILE, _ACTIVITY_FILE, _PERMISSION_FILE,
                  _PERMISSION_FILE + ".tmp", _GUEST_REQUEST_FILE,
                  _GUEST_REQUEST_FILE + ".tmp", _CALL_FILE,

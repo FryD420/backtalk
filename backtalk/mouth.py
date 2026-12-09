@@ -602,8 +602,11 @@ class PhoneSink:
 
     def open(self, rate: int) -> None:
         """Ready for `rate` (24000 Kokoro, 44100 ElevenLabs); a fresh
-        resampler every render. ValueError for any other rate."""
+        resampler every render, and no half frame carried over from the
+        last one (a stale tail would open the next reply). ValueError for
+        any other rate."""
         self._rs = _Resampler(rate)
+        self._carry = np.zeros(0, dtype=np.int16)
 
     def write(self, pcm: np.ndarray) -> None:
         if self._rs is None:

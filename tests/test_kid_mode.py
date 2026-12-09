@@ -498,7 +498,7 @@ src = inspect.getsource(main.amain)
 check("10c. boot clears a stale .voice_kid_mode before the heartbeat",
       "signals.kid_mode_cleared()" in src
       and src.index("signals.kid_mode_cleared()")
-      < src.index("signals.heartbeat_start()"))
+      < src.index("signals.heartbeat_start("))
 
 allowed = {".voice_guest_request", ".voice_guest_feed", ".voice_call",
            ".voice_kid_mode", ".voice_permission"}

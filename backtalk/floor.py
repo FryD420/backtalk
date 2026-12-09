@@ -239,7 +239,7 @@ class _Bg:
 class Floor:
     def __init__(self, mouth, brain=None, user_active=None, perm_pending=None,
                  clock=time.monotonic, cfg=None, unspoken=None, logf=None,
-                 heard=None):
+                 heard=None, news_hold=None):
         cfg = CFG if cfg is None else cfg
         self._log = logf or log
         mode = str(cfg.get("background_speech") or "off").strip().lower()
@@ -257,6 +257,9 @@ class Floor:
         self.brain = brain
         self._user_active = user_active or (lambda: False)
         self._perm_pending = perm_pending or (lambda: False)
+        # While this returns True (a phone call is live) no news starts:
+        # it waits in the queue and plays after, hold_max still applying.
+        self._news_hold = news_hold or (lambda: False)
         self._clock = clock
         if unspoken is None:
             from backtalk import signals
@@ -712,7 +715,13 @@ class Floor:
     def _first_ready(self, skip_held=False):
         """The next news to tell. skip_held is the preempting case: news
         held while the person had the floor, and news already announced
-        then parked, both wait for the answer to finish instead."""
+        then parked, both wait for the answer to finish instead. Nothing
+        is ready while news_hold() says so (a live phone call)."""
+        try:
+            if self._news_hold():
+                return None
+        except Exception:
+            pass
         for b in list(self._queue):
             if b.parked and not b.chunks:
                 if b.closed:             # announced, and nothing more came
