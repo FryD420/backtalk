@@ -64,8 +64,8 @@ class InboxText(str):
 
 @dataclass(frozen=True)
 class Control:
-    action: str      # "allow" | "deny" | "stop"
-    id: str          # the prompt id (allow/deny) or task id (stop)
+    action: str      # "allow" | "deny" | "stop" | "approve_guest" | "reject_guest" | "enroll_open"
+    id: str          # prompt id (allow/deny), task id (stop), request id (*_guest), window id (enroll_open)
 
 
 def _parse_control(ctl):

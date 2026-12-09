@@ -9,6 +9,7 @@ answers expires after ttl_s. The transcript an approval forwards is
 the one stored here, so what Joe saw is exactly what is sent.
 """
 import secrets
+import threading
 import time
 
 from backtalk import signals
@@ -22,34 +23,43 @@ class GuestRequests:
         self._clock = clock
         self._ttl = ttl_s
         self._req = None          # (id, transcript, created) or None
+        # new() (the guest brain), expire() and answer() (the event loop)
+        # may run on different threads: every touch of _req holds this.
+        self._lock = threading.Lock()
 
     def new(self, transcript):
         """Publish a request, replacing any waiting one. Returns its id."""
         req_id = "g-" + secrets.token_hex(6)
-        self._req = (req_id, str(transcript), self._clock())
-        signals.guest_request_waiting(req_id, str(transcript))
+        with self._lock:
+            self._req = (req_id, str(transcript), self._clock())
+            signals.guest_request_waiting(req_id, str(transcript))
         return req_id
+
+    def _expire_locked(self):
+        req = self._req
+        if req and self._clock() - req[2] > self._ttl:
+            self._req = None
+            signals.guest_request_cleared(req[0])
 
     def expire(self):
         """Drop the waiting request once it is older than ttl_s."""
-        if self._req and self._clock() - self._req[2] > self._ttl:
-            req_id = self._req[0]
-            self._req = None
-            signals.guest_request_cleared(req_id)
+        with self._lock:
+            self._expire_locked()
 
     def answer(self, action, req_id):
         """Apply approve_guest / reject_guest. Returns
         (applied, error, transcript_to_forward)."""
-        self.expire()
-        if action not in ("approve_guest", "reject_guest"):
-            return False, "unknown control action", None
-        if self._req is None:
-            return False, NONE_WAITING, None
-        if self._req[0] != req_id:
-            return False, STALE_ID, None
-        _, transcript, _ = self._req
-        self._req = None
-        signals.guest_request_cleared(req_id)
-        if action == "approve_guest":
-            return True, None, transcript
-        return True, None, None
+        with self._lock:
+            self._expire_locked()
+            if action not in ("approve_guest", "reject_guest"):
+                return False, "unknown control action", None
+            req = self._req          # one snapshot; only it is used below
+            if req is None:
+                return False, NONE_WAITING, None
+            if req[0] != req_id:
+                return False, STALE_ID, None
+            self._req = None
+            signals.guest_request_cleared(req_id)
+            if action == "approve_guest":
+                return True, None, req[1]
+            return True, None, None

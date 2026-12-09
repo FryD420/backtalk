@@ -171,6 +171,44 @@ check("12. call file {ts, device, started}, then cleared",
       set(c) == {"ts", "device", "started"}
       and not os.path.exists(signals._CALL_FILE))
 
+# 13. the lock: new() cannot run between answer's check and its use
+import threading
+now2 = [0.0]
+h = GuestRequests(clock=lambda: now2[0])
+old_id = h.new("old words")
+box = {}
+orig_clear = signals.guest_request_cleared
+
+
+def hook(rid=None):
+    # runs inside answer(), after it picked the request: a new() racing
+    # in from another thread must wait, not swap the transcript
+    th = threading.Thread(target=lambda: box.setdefault("new", h.new("NEW words")))
+    th.start()
+    th.join(0.3)
+    box["blocked"] = th.is_alive()
+    box["th"] = th
+    orig_clear(rid)
+
+
+signals.guest_request_cleared = hook
+res13 = h.answer("approve_guest", old_id)
+signals.guest_request_cleared = orig_clear
+box["th"].join(2)
+check("13. new() racing an answer waits; the old tap forwards only the old words",
+      box["blocked"] and res13 == (True, None, "old words"))
+check("13. the old id is then stale and the new request is untouched",
+      h.answer("approve_guest", old_id) == (False, "stale or unknown request id", None)
+      and rec()["id"] == box["new"] and rec()["transcript"] == "NEW words")
+# typed_q missing: the request is NOT consumed
+rid14 = main.GUEST_REQUESTS.new("keep me")
+loop2 = asyncio.new_event_loop()
+r14 = loop2.run_until_complete(main.apply_control(inbox.Control("approve_guest", rid14), None, None))
+r14b = loop2.run_until_complete(main.apply_control(inbox.Control("approve_guest", rid14), None, queue.Queue()))
+loop2.close()
+check("14. no relay queue refuses without consuming the request",
+      r14 == (False, "no relay queue") and r14b == (True, None))
+
 print()
 print("FAILED: " + ", ".join(failures) if failures else "all passed")
 sys.exit(1 if failures else 0)

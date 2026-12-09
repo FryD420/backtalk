@@ -78,8 +78,8 @@ from backtalk.ears import (Ears, explain_audio_failure, record_held,
                            warm as warm_ears)
 # The chunking helpers moved to floor.py (one shared chunker for answers
 # and background news); imported back so existing references keep working.
-from backtalk.guestreq import GuestRequests
 from backtalk.floor import _DIRECTION_TAG, Chunker, Floor, _defence  # noqa: F401
+from backtalk.guestreq import GuestRequests
 from backtalk import mouth as mouth_mod
 from backtalk.mouth import Mouth
 from backtalk.ptt import PTTListener
@@ -874,8 +874,10 @@ class Turns:
 
 # Inbox controls (the phone's Allow / Deny / Stop buttons) apply on the
 # event loop, not on the inbox's worker thread, and never go through
-# typed_q or handle(): a button works within seconds even while a turn
-# is parked in settle_turn, and it never becomes conversation. Stays
+# handle(): a button works within seconds even while a turn is parked in
+# settle_turn, and it never becomes conversation. The one exception is
+# an approved guest request, which is queued on typed_q as RelayedText
+# (serialized like a typed line, never able to answer a prompt). Stays
 # under jarvis-gui's 5 s client timeout.
 CONTROL_TIMEOUT_S = 4.0
 
@@ -899,10 +901,10 @@ class RelayedText(inbox.InboxText):
 
 
 def _apply_guest_answer(ctl, typed_q):
+    if ctl.action == "approve_guest" and typed_q is None:
+        return False, "no relay queue"       # before answer() consumes it
     ok, err, transcript = GUEST_REQUESTS.answer(ctl.action, ctl.id)
     if ok and ctl.action == "approve_guest":
-        if typed_q is None:
-            return False, "no relay queue"
         typed_q.put(RelayedText(RELAY_PREFIX + transcript))
         log(f"[guest] approved {ctl.id}")
     elif ok:
