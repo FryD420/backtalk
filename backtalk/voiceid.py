@@ -72,6 +72,11 @@ DESK_MIN_UTTERANCE_S = 2.0
 DESK_UTTERANCES = 6
 DESK_TOTAL_S = 30.0
 CAR_UTTERANCES = 4
+# Desk consistency guard (leave-one-out cosine of each sample against the
+# mean of the others): under 0.5, or more than 0.25 under the median, is
+# not the same voice as the rest.
+DESK_CONSISTENCY_MIN = 0.5
+DESK_CONSISTENCY_DROP = 0.25
 WINDOW_ALREADY_OPEN = "an enrollment window is already open"
 
 
@@ -108,7 +113,25 @@ class WeSpeakerEmbedder:
     def __init__(self, model_path: str | None = None):
         self.model_path = model_path or default_model_path()
         self._session = None
+        self._failed: str | None = None
         self._lock = threading.Lock()
+
+    def _ensure(self):
+        """The session, loaded once. A failed load (missing file, hash
+        mismatch, onnxruntime error) is cached: logged once, never
+        retried, and every later embed raises at once instead of
+        re-reading and re-hashing the file per utterance. Caller holds
+        the lock."""
+        if self._session is None and self._failed is None:
+            try:
+                self._session = self._load()
+            except Exception as exc:
+                self._failed = type(exc).__name__
+                log(f"[voiceid] model unavailable ({self._failed}); every "
+                    f"verdict is unsure until the voice line restarts")
+        if self._failed is not None:
+            raise RuntimeError("voice ID model unavailable")
+        return self._session
 
     def _load(self):
         with open(self.model_path, "rb") as f:
@@ -145,11 +168,10 @@ class WeSpeakerEmbedder:
         return feats - feats.mean(axis=0, keepdims=True)
 
     def embed(self, pcm: np.ndarray) -> np.ndarray:
-        feats = self._fbank(pcm)
         with self._lock:
-            if self._session is None:
-                self._session = self._load()
-            out = self._session.run(None, {"feats": feats[None, :, :]})[0]
+            session = self._ensure()
+            feats = self._fbank(pcm)
+            out = session.run(None, {"feats": feats[None, :, :]})[0]
         return _unit(out[0])
 
 
@@ -252,6 +274,12 @@ class Verifier:
         self.accept = float(accept)
         self.reject = float(reject)
         self.min_speech_s = float(min_speech_s)
+        # Cut-offs that make no sense (reject >= accept, out of (0, 1],
+        # NaN) fail closed: logged once, every verdict unsure.
+        self.cutoffs_ok = 0.0 < self.reject < self.accept <= 1.0
+        if not self.cutoffs_ok:
+            log(f"[voiceid] bad cut-offs accept={self.accept} "
+                f"reject={self.reject}; every verdict is unsure")
         self.voiceprint = VoicePrint.load(self.path, embedder.model_id)
 
     @property
@@ -270,6 +298,8 @@ class Verifier:
     def assess(self, pcm, speech_s: float) -> tuple[Verdict, np.ndarray | None]:
         """(verdict, embedding or None). The embedding is handed back for
         the caller's in-memory use only (enrollment, per-call labels)."""
+        if not self.cutoffs_ok:
+            return "unsure", None
         if not self.enrolled:
             log("[voiceid] verdict=unsure (not enrolled)")
             return "unsure", None
@@ -308,8 +338,15 @@ class Enrollment:
     owner's print over the car's mic but never enroll a new voice. After
     CAR_UTTERANCES the car centroid is saved and the window closes.
 
+    Desk consistency guard: before saving, each sample is scored against
+    the mean of the OTHER samples. Any sample under DESK_CONSISTENCY_MIN,
+    or more than DESK_CONSISTENCY_DROP under the median, is a different
+    voice (or a cross-talk mess): it is dropped, the save is refused and
+    logged (numbers only), and the window keeps collecting.
+
     `clock` is wall time (the window's `until` goes on the bus for the
-    GUI to show)."""
+    GUI to show). One re-entrant lock covers open, offer and close: the
+    phone line's thread offers while the GUI's control thread opens."""
 
     def __init__(self, verifier: Verifier, clock=time.time):
         self.verifier = verifier
@@ -318,19 +355,30 @@ class Enrollment:
         self.window_id = None
         self.until = 0.0
         self._vecs: list[np.ndarray] = []
-        self._speech = 0.0
+        self._speeches: list[float] = []
+        self._lock = threading.RLock()
+
+    @property
+    def _speech(self) -> float:
+        return float(sum(self._speeches))
 
     @property
     def closed(self) -> bool:
-        if self.stage is not None and self.clock() >= self.until:
-            self._close()
-        return self.stage is None
+        with self._lock:
+            if self.stage is not None and self.clock() >= self.until:
+                self._close()
+            return self.stage is None
+
+    def close(self):
+        with self._lock:
+            if self.stage is not None:
+                self._close()
 
     def _close(self):
         self.stage = None
         self.window_id = None
         self._vecs = []
-        self._speech = 0.0
+        self._speeches = []
         self.publish()
 
     def status(self) -> dict:
@@ -348,6 +396,10 @@ class Enrollment:
         signals.voiceprint_status(self.status())
 
     def open(self, stage, window_id, seconds=300):
+        with self._lock:
+            return self._open(stage, window_id, seconds)
+
+    def _open(self, stage, window_id, seconds):
         if not self.closed:
             return False, WINDOW_ALREADY_OPEN
         if stage not in ("desk", "car"):
@@ -358,7 +410,7 @@ class Enrollment:
         self.window_id = str(window_id)
         self.until = float(self.clock()) + float(seconds)
         self._vecs = []
-        self._speech = 0.0
+        self._speeches = []
         log(f"[voiceid] enrollment window open stage={stage} "
             f"seconds={int(seconds)}")
         self.publish()
@@ -368,6 +420,10 @@ class Enrollment:
         """One utterance inside the window. Returns a line to speak, or
         None (no window, or a car sample that did not verify). The pcm is
         not kept: only its embedding is."""
+        with self._lock:
+            return self._offer(pcm, speech_s)
+
+    def _offer(self, pcm, speech_s):
         if self.closed:
             return None
         if self.stage == "desk":
@@ -378,9 +434,12 @@ class Enrollment:
             if vec is None:
                 return "I missed that one. Keep going."
             self._vecs.append(vec)
-            self._speech += float(speech_s)
+            self._speeches.append(float(speech_s))
             if (len(self._vecs) >= DESK_UTTERANCES
                     and self._speech >= DESK_TOTAL_S):
+                if not self._desk_consistent():
+                    return ("One of those didn't sound like the rest. "
+                            "Keep going.")
                 self._save_desk()
                 return "Voiceprint saved. That's you on file."
             return "Got that. Keep going."
@@ -393,6 +452,29 @@ class Enrollment:
             self._save_car()
             return "Car voiceprint saved."
         return "Got that. Keep going."
+
+    def _desk_consistent(self) -> bool:
+        """Leave-one-out check: drop every sample that does not sound like
+        the others. True when none was dropped (safe to save)."""
+        stack = np.stack(self._vecs)
+        total = stack.sum(axis=0)
+        cos = []
+        for v in stack:
+            rest = total - v
+            n = float(np.linalg.norm(rest))
+            cos.append(float(v @ rest) / n if n > 0 else 0.0)
+        cos = np.array(cos)
+        median = float(np.median(cos))
+        bad = (cos < DESK_CONSISTENCY_MIN) | (
+            cos < median - DESK_CONSISTENCY_DROP)
+        if not bad.any():
+            return True
+        log(f"[voiceid] desk samples inconsistent, not saved: "
+            f"dropped={int(bad.sum())} of={len(cos)} "
+            f"min={float(cos.min()):.3f} median={median:.3f}")
+        self._vecs = [v for v, b in zip(self._vecs, bad) if not b]
+        self._speeches = [s for s, b in zip(self._speeches, bad) if not b]
+        return False
 
     def _save_desk(self):
         emb = self.verifier.embedder

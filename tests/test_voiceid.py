@@ -278,6 +278,91 @@ check("10c. an open window is published with its stage and wall time",
 check("10d. heartbeat_stop removes .voice_voiceprint",
       "_VOICEPRINT_FILE" in open(signals.__file__, encoding="utf-8").read()
       .split("def heartbeat_stop")[1].split("\ndef ")[0])
+e.close()
+
+# --- 12. desk consistency guard: a second voice mixed into the samples
+vp4 = os.path.join(vp2_dir, "mixed.json")
+v4 = voiceid.Verifier(emb, vp4, accept=0.70, reject=0.40, min_speech_s=1.0)
+e4 = voiceid.Enrollment(v4, clock)
+e4.open("desk", "e-000000000009")
+for _ in range(5):
+    e4.offer(joe_pcm, 5.0)
+mixed_line = e4.offer(stranger_pcm, 5.0)
+saved_mixed = os.path.exists(vp4)
+inconsistent = [x for x in LOGS if "desk samples inconsistent" in x]
+check("12. a second voice in the desk samples refuses the save",
+      saved_mixed is False and isinstance(mixed_line, str)
+      and not e4.closed and len(inconsistent) == 1
+      and "dropped=1 of=6" in inconsistent[0])
+e4.offer(joe_pcm, 5.0)
+rec_m = voiceid.VoicePrint.load(vp4, "fake-model-1")
+check("12b. the odd sample is dropped; Joe's next sample saves a clean print",
+      rec_m is not None and rec_m.desk_samples == 6
+      and float(rec_m.desk @ JOE) > 0.95)
+e5 = voiceid.Enrollment(
+    voiceid.Verifier(emb, os.path.join(vp2_dir, "mid.json"), accept=0.70,
+                     reject=0.40, min_speech_s=1.0), clock)
+e5.open("desk", "e-00000000000a")
+for _ in range(5):
+    e5.offer(joe_pcm, 5.0)
+e5.offer(middle_pcm, 5.0)
+check("12c. a sample 0.55 from Joe (over 0.25 under the median) is refused",
+      not os.path.exists(os.path.join(vp2_dir, "mid.json")))
+e5.close()
+
+# --- 13. nonsense cut-offs fail closed
+LOGS.clear()
+for acc, rej in ((0.40, 0.70), (1.5, 0.4), (0.7, 0.0), (float("nan"), 0.4)):
+    vb = voiceid.Verifier(emb, vp_path, accept=acc, reject=rej,
+                          min_speech_s=1.0)
+    check(f"13. cut-offs accept={acc} reject={rej}: Joe is unsure",
+          vb.enrolled and vb.verdict(joe_pcm, 3.0) == "unsure"
+          and vb.verdict(joe_pcm, 3.0) == "unsure")
+check("13b. bad cut-offs are logged once per verifier",
+      sum("bad cut-offs" in x for x in LOGS) == 4)
+
+# --- 14. a model that will not load is tried once, then cached
+LOGS.clear()
+broken = voiceid.WeSpeakerEmbedder(
+    model_path=os.path.join(vp2_dir, "missing.onnx"))
+loads = []
+_real_load = broken._load
+broken._load = lambda: (loads.append(1), _real_load())[1]
+vbroken = voiceid.Verifier(broken, vp_path, accept=0.70, reject=0.40,
+                           min_speech_s=1.0)
+vbroken.voiceprint = voiceid.VoicePrint.load(vp_path, "fake-model-1")
+outs = [vbroken.verdict(joe_pcm, 3.0) for _ in range(5)]
+check("14. a missing model file is read once, logged once, unsure always",
+      outs == ["unsure"] * 5 and len(loads) == 1
+      and sum("model unavailable" in x for x in LOGS) == 1)
+
+# --- 15. enrollment is safe across threads
+import threading  # noqa: E402
+
+vp6 = os.path.join(vp2_dir, "threads.json")
+v6 = voiceid.Verifier(emb, vp6, accept=0.70, reject=0.40, min_speech_s=1.0)
+e6 = voiceid.Enrollment(v6, clock)
+e6.open("desk", "e-00000000000b")
+go = threading.Event()
+lines = []
+
+
+def worker():
+    go.wait()
+    lines.append(e6.offer(joe_pcm, 5.0))
+
+
+threads = [threading.Thread(target=worker) for _ in range(16)]
+for t in threads:
+    t.start()
+go.set()
+for t in threads:
+    t.join()
+rec6 = voiceid.VoicePrint.load(vp6, "fake-model-1")
+check("15. sixteen concurrent offers save exactly one 6-sample print",
+      rec6 is not None and rec6.desk_samples == 6 and e6.closed
+      and sum(1 for x in lines if x is None) == 10
+      and isinstance(getattr(e6, "_lock", None), type(threading.RLock())))
 
 # --- logs carry numbers, never vectors
 check("10e. no log line carries a vector",

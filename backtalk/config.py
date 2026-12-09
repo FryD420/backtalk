@@ -272,7 +272,7 @@ DEFAULTS = {
     # VOICE ID. Every phone utterance is scored against the owner's
     # voiceprint: an embedding (numbers only, never audio), stored
     # OUTSIDE every git repo. "" means the per-user default:
-    # %LOCALAPPDATA%acktalkoiceprint.json on Windows,
+    # %LOCALAPPDATA%\backtalk\voiceprint.json on Windows,
     # ~/.local/share/backtalk/voiceprint.json elsewhere.
     "voiceprint_path": "",
     # Cosine cut-offs against the voiceprint. At or above accept is a
