@@ -78,6 +78,7 @@ from backtalk.ears import (Ears, explain_audio_failure, record_held,
                            warm as warm_ears)
 # The chunking helpers moved to floor.py (one shared chunker for answers
 # and background news); imported back so existing references keep working.
+from backtalk.guestreq import GuestRequests
 from backtalk.floor import _DIRECTION_TAG, Chunker, Floor, _defence  # noqa: F401
 from backtalk import mouth as mouth_mod
 from backtalk.mouth import Mouth
@@ -878,11 +879,50 @@ class Turns:
 # under jarvis-gui's 5 s client timeout.
 CONTROL_TIMEOUT_S = 4.0
 
+# The approved guest line, queued like a typed line. The type is how
+# handle() knows it may never quit, clear, or answer a prompt.
+RELAY_PREFIX = ("(Relayed from a guest voice on the phone call. "
+                "Joe approved it by tap.) ")
+GUEST_APPROVED_LINE = "Okay, I passed that along."
+GUEST_REJECTED_LINE = "Sorry, he said no to that one."
+GUEST_REQUESTS = GuestRequests()
+# Set by the phone line (Task 3.x) while a call is live: callable(text)
+# speaks a line on the call. None when no call is live.
+CALL_SAY = {"fn": None}
 
-async def apply_control(ctl, brain):
+
+class RelayedText(inbox.InboxText):
+    """A guest's request Joe approved by tap. An InboxText, so it can
+    never answer a prompt; handle() also skips quit and console routing
+    for this type."""
+    __slots__ = ()
+
+
+def _apply_guest_answer(ctl, typed_q):
+    ok, err, transcript = GUEST_REQUESTS.answer(ctl.action, ctl.id)
+    if ok and ctl.action == "approve_guest":
+        if typed_q is None:
+            return False, "no relay queue"
+        typed_q.put(RelayedText(RELAY_PREFIX + transcript))
+        log(f"[guest] approved {ctl.id}")
+    elif ok:
+        log(f"[guest] rejected {ctl.id}")
+    if ok and CALL_SAY["fn"] is not None:
+        try:
+            CALL_SAY["fn"](GUEST_APPROVED_LINE
+                           if ctl.action == "approve_guest"
+                           else GUEST_REJECTED_LINE)
+        except Exception as e:
+            log(f"[guest] could not speak on the call: {e!r}")
+    return ok, err
+
+
+async def apply_control(ctl, brain, typed_q=None):
     """Apply one inbox Control on the loop. Returns (applied, error);
     a refusal always carries an error string."""
-    if ctl.action in ("allow", "deny"):
+    if ctl.action in ("approve_guest", "reject_guest"):
+        ok, err = _apply_guest_answer(ctl, typed_q)
+    elif ctl.action in ("allow", "deny"):
         ok, err = apply_permission_control(ctl.action, ctl.id)
     elif ctl.action == "stop":
         ok, err = await brain.stop_task(ctl.id)
@@ -895,11 +935,11 @@ async def apply_control(ctl, brain):
     return ok, err
 
 
-def make_control_handler(loop, brain):
+def make_control_handler(loop, brain, typed_q=None):
     """The inbox's on_control callback. Called on a worker thread; hops
     onto the loop and waits, but never longer than CONTROL_TIMEOUT_S."""
     def handler(ctl):
-        fut = asyncio.run_coroutine_threadsafe(apply_control(ctl, brain),
+        fut = asyncio.run_coroutine_threadsafe(apply_control(ctl, brain, typed_q),
                                                loop)
         try:
             return fut.result(timeout=CONTROL_TIMEOUT_S)
@@ -921,7 +961,7 @@ def boot_controls(loop, brain, typed_q, port):
     starts, and by the time this runs a background agent may have raised
     a REAL prompt (during the resume recap) that must survive."""
     return inbox.start(typed_q, port, log=log,
-                       on_control=make_control_handler(loop, brain))
+                       on_control=make_control_handler(loop, brain, typed_q))
 
 
 async def amain():
@@ -985,6 +1025,9 @@ async def amain():
     # shows a phantom prompt beside a live heartbeat, and before the
     # brain connects and can raise a real one through the gate.
     signals.permission_cleared()
+    # Same for a guest card and a call banner from a dead process.
+    signals.guest_request_cleared()
+    signals.call_cleared()
     # The bus heartbeat (.voice_heartbeat, every ~2 s) starts NOW, on
     # this loop, so the face reads LINK LIVE from the first second of
     # boot and LOST the moment this process dies or the loop wedges.

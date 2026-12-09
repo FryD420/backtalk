@@ -50,7 +50,9 @@ MAX_CONNS = 8                # one local GUI, not a web server; 8 is plenty
 
 _ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 # action -> the one id field it carries
-_CONTROL_FIELDS = {"allow": "prompt_id", "deny": "prompt_id", "stop": "task_id"}
+_CONTROL_FIELDS = {"allow": "prompt_id", "deny": "prompt_id", "stop": "task_id",
+                   "approve_guest": "request_id", "reject_guest": "request_id",
+                   "enroll_open": "window_id"}
 
 
 class InboxText(str):

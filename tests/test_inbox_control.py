@@ -54,6 +54,11 @@ check("3. chat is never a control (JSON inside text)",
 check("3. chat is never a control (bare words)",
       all(type(ok({"text": w})[0]) is str for w in ("allow", "deny", "stop", "yes")))
 check("4. a control is never chat", ok({"control": "yes"}) == (None, "bad control fields"))
+check("1. approve_guest", ok({"control": {"action": "approve_guest", "request_id": "g-1a2b3c4d5e6f"}}) == (C("approve_guest", "g-1a2b3c4d5e6f"), None))
+check("1. reject_guest", ok({"control": {"action": "reject_guest", "request_id": "g-1"}}) == (C("reject_guest", "g-1"), None))
+check("1. enroll_open", ok({"control": {"action": "enroll_open", "window_id": "e-1a2b3c4d5e6f"}}) == (C("enroll_open", "e-1a2b3c4d5e6f"), None))
+check("5. guest actions refuse the wrong id field", ok({"control": {"action": "approve_guest", "prompt_id": "g-1"}})[1] == "bad control fields"
+      and ok({"control": {"action": "enroll_open", "request_id": "e-1"}})[1] == "bad control fields")
 check("5. unknown action", ok({"control": {"action": "approve", "prompt_id": "p-1"}})[1] == "unknown control action")
 check("5. missing action", ok({"control": {"prompt_id": "p-1"}})[1] == "bad control fields")
 check("5. non-string action", ok({"control": {"action": 1, "prompt_id": "p-1"}})[1] == "bad control fields")

@@ -42,6 +42,12 @@ is the whole integration surface:
                       Appended; trimmed to the newest 500 lines once it
                       passes 64 KB
   .voice_permission   JSON {ts, id, tool, what, detail, from_bg} while a permission prompt waits; removed when it is answered, times out or is spoken over
+  .voice_call         JSON {ts, device, started} while a phone call is live
+  .voice_guest_request JSON {ts, id, transcript} while a guest's action
+                      request waits for Joe's tap (one at a time)
+  .voice_guest_feed   JSON lines {ts, who, text}: the call's guest
+                      conversation; emptied at each call start, newest
+                      200 lines kept
 
 Written to signals_dir (default: the repo root). Visualizers built on
 this contract just work. The heartbeat and activity files are how a face
@@ -83,6 +89,10 @@ _HEARD_FILE = os.path.join(_DIR, ".voice_heard")
 _HEARD_MAX_BYTES = 64 * 1024
 _HEARD_KEEP_LINES = 500
 _PERMISSION_FILE = os.path.join(_DIR, ".voice_permission")
+_GUEST_REQUEST_FILE = os.path.join(_DIR, ".voice_guest_request")
+_GUEST_FEED_FILE = os.path.join(_DIR, ".voice_guest_feed")
+_GUEST_FEED_KEEP_LINES = 200
+_CALL_FILE = os.path.join(_DIR, ".voice_call")
 
 _BH = CFG.get("barehands_state_dir") or ""
 _BH_STATE = os.path.join(_BH, "state") if _BH else ""
@@ -316,6 +326,96 @@ def permission_cleared(prompt_id=None):
         pass
 
 
+def _write_atomic(path, rec):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(rec))
+    os.replace(tmp, path)
+
+
+def _clear_guarded(path, rec_id):
+    """Shared by the id-guarded clears: with an id, remove the file only
+    while it still holds that id (unreadable counts as a match); with no
+    id, remove whatever is there plus a leftover temp file. Never raises."""
+    if rec_id is None:
+        try:
+            os.remove(path + ".tmp")
+        except Exception:
+            pass
+    try:
+        if rec_id is not None:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    if json.load(f).get("id") != rec_id:
+                        return
+            except FileNotFoundError:
+                return
+            except Exception:
+                pass
+        os.remove(path)
+    except Exception:
+        pass
+
+
+def guest_request_waiting(req_id, transcript):
+    """A guest on the phone call asked for an action: publish it.
+
+      {ts, id, transcript}
+
+    id is "g-" + 12 hex, the handle approve_guest / reject_guest answer
+    by. Written atomically like .voice_permission. Never raises."""
+    try:
+        _write_atomic(_GUEST_REQUEST_FILE,
+                      {"ts": time.time(), "id": str(req_id),
+                       "transcript": str(transcript)})
+    except Exception:
+        pass
+
+
+def guest_request_cleared(req_id=None):
+    """Remove the guest request (id-guarded, like permission_cleared)."""
+    _clear_guarded(_GUEST_REQUEST_FILE, req_id)
+
+
+def guest_feed(who, text):
+    """Append one line {ts, who, text} to the call's guest feed, trimmed
+    to the newest 200 lines. Never raises."""
+    try:
+        rec = {"ts": time.time(), "who": str(who), "text": str(text)}
+        with open(_GUEST_FEED_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+        with open(_GUEST_FEED_FILE, encoding="utf-8") as f:
+            lines = f.readlines()
+        if len(lines) > _GUEST_FEED_KEEP_LINES:
+            with open(_GUEST_FEED_FILE, "w", encoding="utf-8") as f:
+                f.writelines(lines[-_GUEST_FEED_KEEP_LINES:])
+    except Exception:
+        pass
+
+
+def guest_feed_reset():
+    """Empty the guest feed (each call start). Never raises."""
+    try:
+        with open(_GUEST_FEED_FILE, "w", encoding="utf-8"):
+            pass
+    except Exception:
+        pass
+
+
+def call_live(device, started):
+    """A phone call is live: {ts, device, started}. Atomic. Never raises."""
+    try:
+        _write_atomic(_CALL_FILE, {"ts": time.time(), "device": str(device),
+                                   "started": float(started)})
+    except Exception:
+        pass
+
+
+def call_cleared():
+    """The call is over: remove .voice_call. Never raises."""
+    _clear_guarded(_CALL_FILE, None)
+
+
 _rate_limits: dict = {}
 
 
@@ -464,7 +564,9 @@ def heartbeat_stop():
         _hb_stop_evt.set()
         _hb_thread = None
     for path in (_HEARTBEAT_FILE, _ACTIVITY_FILE, _PERMISSION_FILE,
-                 _PERMISSION_FILE + ".tmp"):
+                 _PERMISSION_FILE + ".tmp", _GUEST_REQUEST_FILE,
+                 _GUEST_REQUEST_FILE + ".tmp", _CALL_FILE,
+                 _CALL_FILE + ".tmp"):
         try:
             os.remove(path)
         except OSError:
