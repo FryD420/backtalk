@@ -278,6 +278,15 @@ async def review_fixes(cfg_dir):
           c.sent[3] == "hello /clear")
     await b.stop()
 
+    # ! (bash mode) and # (memory) too, and hidden format characters
+    # (Unicode Cf: zero-width space, BOM) never smuggle a prefix through
+    for raw in ("!ls", "# remember this", "\ufeff/clear", "\u200b!dir",
+                " \u200b\u2060 #x"):
+        check(f"prefix: {raw.encode('unicode_escape').decode()!r} is speech",
+              G._as_speech(raw) == "Said: " + raw)
+    for raw in ("hello #1", "I said /clear", "", "   "):
+        check(f"prefix: {raw!r} is unchanged", G._as_speech(raw) == raw)
+
     # fix A: the log says "deleted" only when the folder is really gone.
     # A held-open file (the CLI still writing) blocks the delete on Windows.
     said = []

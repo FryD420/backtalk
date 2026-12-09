@@ -32,6 +32,7 @@ import os
 import re
 import shutil
 import tempfile
+import unicodedata
 from pathlib import Path
 
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
@@ -61,14 +62,22 @@ _SORRY = "Sorry, I lost my train of thought. Could you say that again?"
 _DRAIN_S = 15.0
 
 # A prompt that starts with "/" is a CLI slash command (/clear, /compact,
-# /model ...). A guest's transcript must only ever be speech, so one that
-# starts with "/" goes out behind this plain word. The CLI only reads a
-# command at the very start of the prompt.
+# /model ...); "!" is bash mode and "#" is memory in the CLI's own input.
+# A guest's transcript must only ever be speech, so one that starts with
+# any of them goes out behind this plain word. "Starts with" skips
+# whitespace AND hidden format characters (Unicode Cf: zero-width space,
+# BOM ...), so an invisible character cannot smuggle a prefix through.
+# The CLI only reads these at the very start of the prompt.
 _SAID = "Said: "
+_COMMAND_PREFIXES = ("/", "!", "#")
 
 
 def _as_speech(text: str) -> str:
-    return _SAID + text if text.lstrip().startswith("/") else text
+    for ch in text:
+        if ch.isspace() or unicodedata.category(ch) == "Cf":
+            continue
+        return _SAID + text if ch in _COMMAND_PREFIXES else text
+    return text
 
 # The CLI keeps every session's transcript under
 # <config dir>/projects/<slug of the cwd>/. A guest's words must not
