@@ -120,6 +120,24 @@ _last_waveform_write = 0.0
 _static_proc: subprocess.Popen | None = None
 
 
+_state_listeners: list = []
+_state_listeners_lock = threading.Lock()
+
+
+def on_state(cb):
+    """Call cb(name) on every set_state (a live phone call forwards
+    {"state": S} frames this way). Returns a remover; calling it twice
+    is harmless. A listener that raises is dropped, never fatal."""
+    with _state_listeners_lock:
+        _state_listeners.append(cb)
+
+    def remove():
+        with _state_listeners_lock:
+            if cb in _state_listeners:
+                _state_listeners.remove(cb)
+    return remove
+
+
 def set_state(name: str):
     """Write the state. Never raises — the show must go on."""
     try:
@@ -133,6 +151,15 @@ def set_state(name: str):
                 f.write(name)
         except OSError:
             pass
+    with _state_listeners_lock:
+        listeners = list(_state_listeners)
+    for cb in listeners:
+        try:
+            cb(name)
+        except Exception:
+            with _state_listeners_lock:
+                if cb in _state_listeners:
+                    _state_listeners.remove(cb)
 
 
 def feed_waveform(pcm: np.ndarray):
