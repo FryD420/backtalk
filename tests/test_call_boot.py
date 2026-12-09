@@ -284,7 +284,7 @@ bound = []
 line = None
 
 
-def on_start(device):
+def on_start(device, token=None):
     bound.append(line.bind_current())
 
 
@@ -339,7 +339,7 @@ class _Line:
     def start(self):
         return None
 
-    def close_current(self, reason):
+    def close_current(self, reason, token=None):
         pass
 
 

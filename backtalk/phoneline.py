@@ -21,27 +21,71 @@ length 1 to 65536; anything else closes the connection.
   0x02  seq (uint32 big-endian) then mono int16 little-endian PCM,
         an even number of bytes, 2 to 19200
 16000 Hz both ways. Uplink arrives in any size; PhoneSource re-chunks it
-into the ears' 480-sample frames. seq counts from 0 per direction per
-call and wraps at 2^32; an uplink gap is logged as a count, never fatal.
+into the ears' 480-sample frames. Downlink goes out in 20 ms frames (320
+samples), paced in real time. seq counts from 0 per direction per call
+and wraps at 2^32; an uplink gap is logged as a count, never fatal. A
+frame that breaks the format (type, length, odd or out-of-range PCM,
+JSON over 4096 bytes) ends the call "refused" and closes the socket.
 
-One call at a time. A connection's first message must be
-{"call": "start", "device": "<name>"}; anything else gets
-{"call": "ended", "reason": "refused"} and the socket closes. A valid
-start on a second connection ends the live one with reason "replaced"
-(the newer call wins). After the start:
-  {"call": "end"}   hang-up: ended/hangup, closed
-  {"enroll": "car"} goes to on_control
-  anything else     refused and logged, the call carries on
-  a bad frame       ended/refused, closed
+JSON control messages, every one; exact keys, nothing extra (README.md,
+"The phone line", carries this same list).
+
+relay -> backtalk:
+  {"call": "start", "device": "<name>"}
+        the first message, within HANDSHAKE_S (10 s) of connecting.
+        device: a printable string, 1 to 128 chars. Anything else first,
+        or nothing in time: {"call": "ended", "reason": "refused"}, the
+        socket closes. A valid start ends a live call on another
+        connection with "replaced" (the newer call wins). At most
+        MAX_PENDING (4) connections wait to start at once.
+  {"call": "end"}
+        hang-up: {"call": "ended", "reason": "hangup"}, closed.
+  {"enroll": "car"}
+        open the car enrollment stage on the live call (goes to
+        on_control). Refused with a log line, nothing on the wire, when
+        voice ID is off, there is no desk voiceprint yet or a window is
+        already open; the window shows in .voice_voiceprint and what it
+        says goes down the call as speech.
+  anything else after the start (a second start, an unknown key)
+        refused and logged; the call carries on.
+
+backtalk -> relay:
+  {"call": "started"}
+        once, right after a valid start.
+  {"call": "ended", "reason": R}
+        the call is over; the socket closes after it. R is one of
+        END_REASONS: "hangup" (the relay's {"call": "end"}), "quit" (the
+        owner, verified, said the quit phrase), "replaced" (a newer
+        connection started a call), "shutdown" (the voice line is
+        closing), "refused" (bad first message, no start in time, a bad
+        frame). Nothing is sent when the socket itself is lost.
+  {"state": S}
+        S in "idle", "listening", "thinking", "speaking": the voice
+        line's state, only while the speaker is on the call (the call's
+        own turns). A desk turn is not forwarded; when one takes the
+        speaker back to the PC the phone gets {"state": "idle"}.
+  {"flush": true}
+        drop every queued downlink frame now: playback on the call
+        stopped mid-reply (barge-in, a mute, a cut reply, the speaker
+        moving off the phone, a playback error).
+  {"guest_request": true}
+        a guest request card waits for the owner's tap; content-free.
+
+Kid mode, guest card answers and the desk enrollment window are inbox
+controls, never on this socket.
 
 Callbacks (all from the line's threads, or from close_current's caller;
-one that raises is logged and never takes the line down):
-  on_start(device)      a call is now current; send_json reaches it
-  on_audio(seq, pcm)    uplink PCM (int16, 16 kHz) of the current call
-  on_control(msg)       a parsed control other than start/end
-  on_close(reason)      the current call is over, exactly once per
-                        started call: "hangup", "replaced", "refused",
-                        "dropped" (socket lost) or close_current's reason
+one that raises is logged and never takes the line down). `token` is
+the connection's own call token (an int, new for every started call):
+it is how the receiver tells an old connection's late close or control
+from the newer call's, whatever order the threads deliver them in.
+  on_start(device, token)   a call is now current; send_json reaches it
+  on_audio(seq, pcm)        uplink PCM (int16, 16 kHz) of the current call
+  on_control(msg, token)    a parsed control other than start/end
+  on_close(reason, token)   that call is over, exactly once per started
+                            call: "hangup", "replaced", "refused",
+                            "dropped" (socket lost) or close_current's
+                            reason
 
 send_json / send_audio never block: they queue onto the call's writer
 thread. A peer that stops reading until the queue fills is dropped.
@@ -218,6 +262,7 @@ class _Conn:
         self.started = False
         self.ended = False
         self.device = None
+        self.token = None            # set when the call starts
         self.next_seq = None
         self.gaps = 0
 
@@ -275,6 +320,7 @@ class PhoneLine:
         self._srv = None
         self.address = None
         self._starting = threading.local()   # the conn on_start is for
+        self._tokens = 0                     # the last call token given
 
     # ---- listening ---------------------------------------------------
 
@@ -416,7 +462,8 @@ class PhoneLine:
                     if msg is None or "call" in msg:
                         self._log("[phoneline] refused control (not in the table)")
                         continue
-                    self._call("on_control", self._on_control, msg)
+                    self._call("on_control", self._on_control, msg,
+                               conn.token)
                 if stop:
                     break
                 if bad is not None:
@@ -437,12 +484,14 @@ class PhoneLine:
                 old, self._current = self._current, conn
                 conn.started = True
                 conn.device = device
+                self._tokens += 1
+                conn.token = self._tokens
         if old is not None:
             self._end(old, "replaced")
         self._log(f"[phoneline] call started ({device})")
         self._starting.conn = conn
         try:
-            self._call("on_start", self._on_start, device)
+            self._call("on_start", self._on_start, device, conn.token)
         finally:
             self._starting.conn = None
 
@@ -475,7 +524,7 @@ class PhoneLine:
         if conn.gaps:
             self._log(f"[phoneline] uplink seq gap count {conn.gaps}")
         self._log(f"[phoneline] call ended ({reason})")
-        self._call("on_close", self._on_close, reason)
+        self._call("on_close", self._on_close, reason, conn.token)
 
     # ---- the live call -----------------------------------------------
 
@@ -536,8 +585,8 @@ class PhoneLine:
         return send_json, send_audio
 
     def stop(self, reason="shutdown"):
-        """Stop listening (the accept thread ends) and end the live call.
-        Never raises; calling it twice is harmless."""
+        """Stop listening (the accept thread ends) and end the live call,
+        whichever it is. Never raises; calling it twice is harmless."""
         srv, self._srv = self._srv, None
         if srv is not None:
             try:
@@ -546,14 +595,18 @@ class PhoneLine:
                 pass
         self.close_current(reason)
 
-    def close_current(self, reason):
+    def close_current(self, reason, token=None):
         """End the live call: {"call": "ended", "reason": reason}, then
         close. A reason outside END_REASONS goes out as "shutdown".
-        No call live: nothing happens."""
+        With a token, only the call that token names is closed: a newer
+        call that replaced it in the meantime is left alone. No call
+        live (or a different one): nothing happens."""
         if reason not in END_REASONS:
             self._log(f"[phoneline] unknown end reason {reason!r}, sending shutdown")
             reason = "shutdown"
         with self._lock:
             conn = self._current
+            if conn is not None and token is not None and conn.token != token:
+                conn = None
         if conn is not None:
             self._end(conn, reason)

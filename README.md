@@ -143,7 +143,26 @@ before the cut.
 
 Set `phone_line_port` in `backtalk.json` (default `0`, which is off; e.g. `8797`) and the running voice session listens on `127.0.0.1:<port>`. A program you run on the same machine (a phone-call relay) connects there and carries one phone call into the SAME live session the microphone talks to: its audio is heard, transcribed and checked locally, and the reply is spoken back down the same socket. It never binds anything but loopback, closes any non-127 peer unread, and **takes one call at a time** (a new valid call replaces the live one). If the port is taken, the log says so and the voice line carries on with the phone off.
 
-**The wire format, in one paragraph.** Every message is a type byte, a 4-byte big-endian length (1 to 65536), then the payload. Type `0x01` is a UTF-8 JSON object (at most 4096 bytes); type `0x02` is a 4-byte big-endian sequence number followed by mono 16-bit little-endian PCM at 16000 Hz, both directions (2 to 19200 bytes of PCM per frame, an even count). The first message on a connection must be `{"call": "start", "device": "<name>"}`; anything else is refused and the socket closes. After that, `{"call": "end"}` hangs up, `{"enroll": "car"}` asks for the car enrollment stage, and the line answers `{"call": "ended", "reason": "..."}` when it closes. A bad frame ends the call. Sequence gaps on the uplink are logged as a count and never fatal. The comments at the top of `backtalk/phoneline.py` are the full contract; a relay should implement it from that text.
+**The wire format.** Every message is a type byte, a 4-byte big-endian length (1 to 65536), then the payload. Type `0x01` is a UTF-8 JSON object (at most 4096 bytes); type `0x02` is a 4-byte big-endian sequence number followed by mono 16-bit little-endian PCM at 16000 Hz, both directions (2 to 19200 bytes of PCM per frame, an even count). Uplink audio may arrive in any frame size (the relay sends 30 ms, 480 samples); downlink audio goes out in 20 ms frames (320 samples), paced in real time. The sequence number counts from 0 per direction per call and wraps at 2^32; gaps on the uplink are logged as a count and never fatal. A frame that breaks any of this (unknown type, bad length, odd or out-of-range PCM, JSON over 4096 bytes) ends the call with `refused` and closes the socket.
+
+**The JSON control messages, every one, with their exact keys.** A JSON message must match one of these exactly; no extra keys.
+
+From the relay to backtalk:
+
+- `{"call": "start", "device": "<name>"}`: must be the first message on a connection, within 10 seconds of connecting. `device` is a non-empty printable string of at most 128 characters (the name the relay authenticated). Anything else first, or nothing within 10 seconds, gets `{"call": "ended", "reason": "refused"}` and the socket closes. A valid start ends any live call on another connection with `replaced` (the newer call wins). At most 4 connections may be waiting to start at once.
+- `{"call": "end"}`: hang-up. backtalk answers `{"call": "ended", "reason": "hangup"}` and closes.
+- `{"enroll": "car"}`: open the car enrollment stage on the live call (5 minutes; see "Enrolling your voice"). It is refused, with a log line and nothing on the wire, when voice ID is off, when there is no desk voiceprint yet, or when a window is already open. The window's state is published in `.voice_voiceprint`, and what it says goes down the call as speech.
+- Anything else after the start (a second `start`, an unknown key, a non-object) is refused with a log line, and the call carries on.
+
+From backtalk to the relay:
+
+- `{"call": "started"}`: once, right after a valid start.
+- `{"call": "ended", "reason": R}`: the call is over and the socket closes after it. R is `hangup` (the relay sent `{"call": "end"}`), `quit` (the owner, verified, said the quit phrase), `replaced` (a newer connection started a call), `shutdown` (the voice line is closing), or `refused` (a bad first message, no start within 10 seconds, or a bad frame). When the socket itself is lost nothing is sent.
+- `{"state": S}`: S is `idle`, `listening`, `thinking` or `speaking`, the voice line's state, sent only while the reply in play belongs to the call (the call's own turns). A turn at the desk keyboard during a call is not forwarded; when one takes the speaker back to the PC the phone gets `{"state": "idle"}`.
+- `{"flush": true}`: drop every downlink audio frame still queued, now. Sent whenever playback on the call stops in the middle of a reply: a barge-in, a mute, a reply that was cut, the speaker moving off the phone, or a playback error.
+- `{"guest_request": true}`: a guest request card is waiting for the owner's tap. Content-free on purpose; the card itself is in `.voice_guest_request`.
+
+Kid mode, guest card answers and the desk enrollment window are never on this socket: they are inbox controls (below). The comments at the top of `backtalk/phoneline.py` carry this same list; a relay should implement it from that text.
 
 **No audio of anyone is ever written to disk.** Not Joe's, not a guest's, not for debugging. Call audio lives in memory, becomes a transcript and an embedding, and is dropped.
 
@@ -172,8 +191,8 @@ The voiceprint is **numbers only**, at `%LOCALAPPDATA%\backtalk\voiceprint.json`
 
 Voice ID is always on. What happens to a voice that isn't yours depends on **kid mode**, switched only by a tap in the desktop app or the phone's call screen, never by anything spoken or typed, so nobody can say it off.
 
-- **Off (the default at the start of every call).** Every non-Joe voice, and anything unsure, is ignored completely. It is logged with an anonymous label and gets no reply, no mute and no brain.
-- **On.** A voice that isn't verified gets a locked-down guest chat: a separate session with no tools, no files, no CLAUDE.md, no memory and no vault, curse-free and kid-friendly. Any voice may mute playback ("stop"); console phrases, quit phrases and spoken "yes" from a non-Joe voice are dropped. If the guest asks for something to be done, the guest says it will pass it to the boss and a **guest request card** appears. Nothing runs until you tap Approve; then the exact words on the card go into the live session as a turn marked as relayed from a guest. Reject, a stale id and a second answer for the same card are refused.
+- **Off (the default at the start of every call).** Any other voice, and anything unsure, is ignored completely. It is logged with an anonymous label and gets no reply, no mute and no brain. That includes you when voice ID can't be sure: it needs about a second of speech, so a lone short "stop" of yours that comes back unsure is ignored too. Say a little more ("stop talking, please"), or use the talk key or the app.
+- **On.** A voice that isn't verified gets a locked-down guest chat: a separate session with no tools, no files, no CLAUDE.md, no memory and no vault, curse-free and kid-friendly. Any voice may mute playback ("stop"); console phrases, quit phrases and spoken "yes" from any other voice are dropped. If the guest asks for something to be done, the guest says it will pass it to the boss and a **guest request card** appears. Nothing runs until you tap Approve; then the exact words on the card go into the live session as a turn marked as relayed from a guest. Reject clears the card and nothing runs. Either answer is also spoken on the call, if one is live. A stale id, and a second answer for the same card, are refused.
 
 Other voices on a call are told apart in memory only and labelled in order of first speech, "Voice 1", "Voice 2", and so on, in the guest feed and the log. No profile, no name, no age guess; the labels are dropped at hang-up and restart at Voice 1 on the next call. Your voiceprint is the only one ever stored.
 
@@ -185,8 +204,8 @@ The state files, all in `signals_dir`:
 
 - `.voice_call`: JSON `{ts, device, started}` while a call is live; gone when it ends.
 - `.voice_guest_request`: JSON `{ts, id, transcript}` while a guest's request waits for your tap (one at a time; the id is `g-` and 12 hex characters).
-- `.voice_guest_feed`: JSON lines `{ts, who, text}`, the call's guest conversation. Emptied at each call start, newest 200 lines kept, and visible after the call ends until the next one starts.
-- `.voice_kid_mode`: the kid mode switch, while a call is live.
+- `.voice_guest_feed`: JSON lines `{"ts": float, "who": "guest" | "jarvis", "text": str}`, plus `"voice": "Voice N"` on a guest's own line (the anonymous label; absent on the assistant's lines). The call's guest conversation: emptied at boot and at each call start, newest 200 lines kept, visible after the call ends until the next one starts, and removed when the voice line closes.
+- `.voice_kid_mode`: JSON `{"on": bool, "ts": float}`, written atomically when kid mode is tapped on or off during a call. No file means off (every call starts with it off); removed at hang-up, at boot and when the voice line closes.
 - `.voice_voiceprint`: JSON `{ts, enrolled, model, desk_samples, car_samples, window}`, the voiceprint's status. Never the vector.
 
 The new inbox controls, sent exactly like `allow` and `deny` (the reply is `{"ok": true}` when applied):
@@ -196,7 +215,7 @@ The new inbox controls, sent exactly like `allow` and `deny` (the reply is `{"ok
     {"control": {"action": "kid_mode", "on": true}}
     {"control": {"action": "enroll_open", "window_id": "<id>"}}
 
-`kid_mode` takes a real JSON `true` or `false` (anything else is refused) and answers `"no call is live"` when there is no call. `enroll_open` is refused while a window is already open. Like every control, these carry the trust of your keyboard: only run software you trust on a machine with the inbox on.
+`kid_mode` takes a real JSON `true` or `false` (anything else is refused) and answers `"no call is live"` when there is no call. `enroll_open` is refused while a window is already open. The first `enroll_open` after a start can take longer than the inbox's 4-second control timeout while the voice model loads: the reply is then `"timed out applying the control"`, yet the window still opens. Read `.voice_voiceprint` (its `window`) to see what happened. Like every control, these carry the trust of your keyboard: only run software you trust on a machine with the inbox on.
 
 ## The fine print that matters
 

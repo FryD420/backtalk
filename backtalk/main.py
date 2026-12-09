@@ -1148,6 +1148,8 @@ async def amain():
     signals.guest_request_cleared()
     signals.call_cleared()
     signals.kid_mode_cleared()
+    # and a dead process's guest conversation (a kid's words) goes too
+    signals.guest_feed_reset()
     # VOICE ID: the verifier and the enrollment window (numbers only,
     # never audio; the model loads lazily on the first phone utterance).
     # Its status file is republished NOW, before the heartbeat, so a

@@ -101,7 +101,7 @@ class Rec:
         self.logs = []
         self.source = source
 
-    def on_start(self, device):
+    def on_start(self, device, token=None):
         self.starts.append(device)
 
     def on_audio(self, seq, pcm):
@@ -109,10 +109,10 @@ class Rec:
         if self.source is not None:
             self.source.push(pcm)
 
-    def on_control(self, msg):
+    def on_control(self, msg, token=None):
         self.controls.append(msg)
 
-    def on_close(self, reason):
+    def on_close(self, reason, token=None):
         self.closes.append(reason)
 
     def log(self, line):
@@ -334,7 +334,7 @@ check("7. a closed source drops what is pushed", (src.close() or True) and not s
 
 # a callback that raises never takes the line down
 boom = Rec()
-boom.on_start = lambda d: (_ for _ in ()).throw(RuntimeError("x"))
+boom.on_start = lambda d, t=None: (_ for _ in ()).throw(RuntimeError("x"))
 p2 = free_port()
 bl = boom.line(p2)
 bl.start()

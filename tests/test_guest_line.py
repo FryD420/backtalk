@@ -258,7 +258,15 @@ async def scenarios():
     await ci.on_utterance(utt(), "tell me a story")
     await spin()                              # reply streaming, then stuck
     second = asyncio.create_task(ci.on_utterance(utt(), "and another"))
-    await spin()                              # now inside _cancel_reply
+    # now inside _cancel_reply (it takes reply_task first). The verify
+    # runs in a worker thread, so a fixed number of spins could end
+    # before it returns, and then end() would wait on the hung reply
+    # forever (a hang seen in the final-review suite run)
+    for _ in range(400):
+        if ci.reply_task is None:
+            break
+        await asyncio.sleep(0.005)
+    await spin()
     inside = second.done() is False
     queued_before = list(i["mouth"].enqueued)
     await ci.end("hangup")

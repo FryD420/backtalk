@@ -45,9 +45,14 @@ is the whole integration surface:
   .voice_call         JSON {ts, device, started} while a phone call is live
   .voice_guest_request JSON {ts, id, transcript} while a guest's action
                       request waits for Joe's tap (one at a time)
-  .voice_guest_feed   JSON lines {ts, who, text}: the call's guest
-                      conversation; emptied at each call start, newest
-                      200 lines kept
+  .voice_guest_feed   JSON lines {ts, who, text} plus "voice": "Voice N"
+                      on a guest's own line: the call's guest
+                      conversation; emptied at boot and at each call
+                      start, newest 200 lines kept, removed at
+                      heartbeat_stop()
+  .voice_kid_mode     JSON {on, ts} once kid mode is tapped on or off
+                      during a call; no file means off. Removed at
+                      hang-up, at boot and at heartbeat_stop()
   .voice_voiceprint   JSON {ts, enrolled, model, desk_samples,
                       car_samples, window}: the voiceprint's status,
                       never the vector
@@ -657,7 +662,8 @@ def heartbeat_stop():
                  _GUEST_REQUEST_FILE + ".tmp", _CALL_FILE,
                  _CALL_FILE + ".tmp", _KID_MODE_FILE,
                  _KID_MODE_FILE + ".tmp", _VOICEPRINT_FILE,
-                 _VOICEPRINT_FILE + ".tmp"):
+                 _VOICEPRINT_FILE + ".tmp", _GUEST_FEED_FILE,
+                 _GUEST_FEED_FILE + ".tmp"):
         try:
             os.remove(path)
         except OSError:
