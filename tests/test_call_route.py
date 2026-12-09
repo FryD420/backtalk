@@ -3,9 +3,11 @@
 """Routing a call utterance (Task 2.3).
 
 On a phone call every utterance carries a voice-ID verdict. Verified
-Joe goes through handle() exactly like a PTT utterance; an unverified
-or unsure voice goes to the guest, and never gets a console verb, a
-stop that interrupts, a quit, or a prompt answer. Any voice may MUTE.
+Joe goes through handle() exactly like a PTT utterance. With kid mode
+OFF (Task 2.5, the default) every other voice is ignored, stop phrases
+included. With kid mode ON an unverified or unsure voice goes to the
+guest, and never gets a console verb, a stop that interrupts, a quit,
+or a prompt answer; any voice may MUTE.
 A quit phrase on a call ends the CALL, never the voice line. An
 approved guest request (RelayedText) skips quit and console routing.
 
@@ -44,36 +46,36 @@ def check(name, ok):
 Q = ["goodbye jarvis", "hang up jarvis"]
 
 check("1. verified words go to Joe's path",
-      route("what's on today", "match", Q) == "joe")
+      route("what's on today", "match", False, Q) == "joe")
 check("2. verified quit ends the call",
-      route("goodbye jarvis", "match", Q) == "end_call")
-check("3. unsure 'stop' mutes", route("stop", "unsure", Q) == "mute")
-check("4. unsure 'yes' is dropped", route("yes", "unsure", Q) == "drop")
+      route("goodbye jarvis", "match", False, Q) == "end_call")
+check("3. unsure 'stop' mutes", route("stop", "unsure", True, Q) == "mute")
+check("4. unsure 'yes' is dropped", route("yes", "unsure", True, Q) == "drop")
 check("5. unverified console phrase is dropped",
-      route("clear the session", "no_match", Q) == "drop")
+      route("clear the session", "no_match", True, Q) == "drop")
 check("6. unverified text containing a quit phrase is dropped",
-      route("tell him goodbye jarvis", "no_match", Q) == "drop")
+      route("tell him goodbye jarvis", "no_match", True, Q) == "drop")
 check("7. unverified ordinary words go to the guest",
-      route("what's your favourite dinosaur", "unsure", Q) == "guest")
+      route("what's your favourite dinosaur", "unsure", True, Q) == "guest")
 # the rest of the blocked set, both unverified verdicts
 check("7a. unverified 'confirm' and 'details' are dropped",
-      all(route(t, v, Q) == "drop"
+      all(route(t, v, True, Q) == "drop"
           for t in ("confirm", "Confirm.", "give me the details",
                     "yes, confirm", "go ahead")
           for v in ("no_match", "unsure")))
 check("7b. unverified 'stop' inside a sentence is not a mute",
-      route("stop the dinosaur", "no_match", Q) == "guest")
+      route("stop the dinosaur", "no_match", True, Q) == "guest")
 check("7c. verified 'stop' and console phrases stay on Joe's path",
-      route("stop", "match", Q) == "joe"
-      and route("clear the session", "match", Q) == "joe")
+      route("stop", "match", False, Q) == "joe"
+      and route("clear the session", "match", False, Q) == "joe")
 check("7d. an unknown verdict fails closed (never Joe)",
-      route("what's on today", "maybe", Q) == "guest"
-      and route("clear the session", "maybe", Q) == "drop")
+      route("what's on today", "maybe", True, Q) == "guest"
+      and route("clear the session", "maybe", True, Q) == "drop")
 
 
-def _safe_route(text, verdict):
+def _safe_route(text, verdict, kid=True):
     try:
-        return route(text, verdict, Q)
+        return route(text, verdict, kid, Q)
     except Exception as e:
         return repr(e)
 
@@ -82,6 +84,27 @@ check("7e. no text at all never raises (verified or not)",
       _safe_route(None, "match") == "joe"
       and _safe_route(None, "unsure") == "guest"
       and _safe_route("", "no_match") == "guest")
+
+# Kid mode (Task 2.5): off, every voice but Joe's verified one is ignored
+_ALL = ("what's your favourite dinosaur", "stop", "stop that", "yes",
+        "confirm", "clear the session", "goodbye jarvis",
+        "kid mode on", "kid mode off", "", None)
+check("7f. kid mode off: every unverified text is ignored, stop and quit "
+      "included",
+      all(_safe_route(t, v, False) == "ignore"
+          for t in _ALL for v in ("no_match", "unsure", "maybe")))
+check("7g. Joe's verified words act the same in both modes",
+      all(route(t, "match", k, Q) == want
+          for k in (False, True)
+          for t, want in (("what's on today", "joe"), ("stop", "joe"),
+                          ("kid mode off", "joe"),
+                          ("goodbye jarvis", "end_call"))))
+check("7h. kid mode on: never 'ignore' for an unverified voice",
+      all(_safe_route(t, "unsure", True) != "ignore" for t in _ALL))
+check("7i. a non-bool kid_mode that is truthy is NOT kid mode on "
+      "(fail closed)",
+      _safe_route("hello there", "unsure", "yes") == "ignore"
+      and _safe_route("hello there", "unsure", 1) == "ignore")
 
 
 class FakeFloor:

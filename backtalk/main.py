@@ -901,6 +901,10 @@ GUEST_REQUESTS = GuestRequests()
 # Set by the phone line (Task 3.x) while a call is live: callable(text)
 # speaks a line on the call. None when no call is live.
 CALL_SAY = {"fn": None}
+# Set by the phone line (Task 3.x) to the live call.Call; the kid_mode
+# control (a tap, never a voice) switches kid mode on it. None, or a
+# call that has ended, refuses the control.
+CURRENT_CALL = {"call": None}
 
 
 class RelayedText(inbox.InboxText):
@@ -975,6 +979,17 @@ def make_handler(turns, floor, mouth, run_console, end_call=None):
     return handle
 
 
+async def _apply_kid_mode(ctl):
+    """Kid mode is a tap switch on the live call (Task 2.5)."""
+    if ctl.id not in ("on", "off"):
+        return False, "bad control fields"
+    call = CURRENT_CALL["call"]
+    if call is None or not call.live:
+        return False, "no call is live"
+    await call.set_kid_mode(ctl.id == "on")
+    return True, None
+
+
 def _apply_guest_answer(ctl, typed_q):
     if ctl.action == "approve_guest" and typed_q is None:
         return False, "no relay queue"       # before answer() consumes it
@@ -999,6 +1014,8 @@ async def apply_control(ctl, brain, typed_q=None):
     a refusal always carries an error string."""
     if ctl.action in ("approve_guest", "reject_guest"):
         ok, err = _apply_guest_answer(ctl, typed_q)
+    elif ctl.action == "kid_mode":
+        ok, err = await _apply_kid_mode(ctl)
     elif ctl.action in ("allow", "deny"):
         ok, err = apply_permission_control(ctl.action, ctl.id)
     elif ctl.action == "stop":
@@ -1105,6 +1122,7 @@ async def amain():
     # Same for a guest card and a call banner from a dead process.
     signals.guest_request_cleared()
     signals.call_cleared()
+    signals.kid_mode_cleared()
     # The bus heartbeat (.voice_heartbeat, every ~2 s) starts NOW, on
     # this loop, so the face reads LINK LIVE from the first second of
     # boot and LOST the moment this process dies or the loop wedges.

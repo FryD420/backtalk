@@ -93,6 +93,7 @@ _GUEST_REQUEST_FILE = os.path.join(_DIR, ".voice_guest_request")
 _GUEST_FEED_FILE = os.path.join(_DIR, ".voice_guest_feed")
 _GUEST_FEED_KEEP_LINES = 200
 _CALL_FILE = os.path.join(_DIR, ".voice_call")
+_KID_MODE_FILE = os.path.join(_DIR, ".voice_kid_mode")
 
 _BH = CFG.get("barehands_state_dir") or ""
 _BH_STATE = os.path.join(_BH, "state") if _BH else ""
@@ -416,6 +417,21 @@ def call_cleared():
     _clear_guarded(_CALL_FILE, None)
 
 
+def kid_mode_set(on):
+    """Kid mode on the live call, for the GUI and the phone to show:
+    {on, ts}. Atomic. No file means off (every call starts off). Only
+    the kid_mode inbox control (a tap) gets here. Never raises."""
+    try:
+        _write_atomic(_KID_MODE_FILE, {"on": on is True, "ts": time.time()})
+    except Exception:
+        pass
+
+
+def kid_mode_cleared():
+    """Remove .voice_kid_mode (call end, boot). Never raises."""
+    _clear_guarded(_KID_MODE_FILE, None)
+
+
 _rate_limits: dict = {}
 
 
@@ -566,7 +582,8 @@ def heartbeat_stop():
     for path in (_HEARTBEAT_FILE, _ACTIVITY_FILE, _PERMISSION_FILE,
                  _PERMISSION_FILE + ".tmp", _GUEST_REQUEST_FILE,
                  _GUEST_REQUEST_FILE + ".tmp", _CALL_FILE,
-                 _CALL_FILE + ".tmp"):
+                 _CALL_FILE + ".tmp", _KID_MODE_FILE,
+                 _KID_MODE_FILE + ".tmp"):
         try:
             os.remove(path)
         except OSError:

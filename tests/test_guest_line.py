@@ -6,7 +6,9 @@ One call utterance flows through call.Call: verify (a stub) -> callroute
 -> Joe's handle(source="call") or the guest brain. The guest's reply is
 spoken through the real speak_reply and a real Floor onto FakeMouth,
 written to the guest feed, and a <<pass_to_boss>> tag raises one guest
-request card. Any voice may mute; only Joe reaches handle().
+request card. Any voice may mute; only Joe reaches handle(). Every
+call here has kid mode ON (Task 2.5): with it off, no guest rule runs
+(tests/test_kid_mode.py).
 
 Every signals path is redirected to a temp folder first; the live bus
 is never touched. No audio on disk, no model, no SDK.
@@ -104,7 +106,7 @@ def feed_lines():
         return []
 
 
-def build(verdict, handle=None):
+def build(verdict, handle=None, kid=True):
     mouth = FakeMouth()
     unspoken = Unspoken()
     floor = Floor(mouth, unspoken=unspoken, heard=lambda *a: None,
@@ -127,6 +129,8 @@ def build(verdict, handle=None):
     c = call_mod.Call("S23", mouth, floor, turns, handle or fake_handle,
                       guest_factory, verify, GuestRequests(),
                       send=sent.append)
+    # Task 2.5: the guest rules apply only with kid mode on (a tap)
+    c.kid_mode = kid
     return dict(call=c, mouth=mouth, floor=floor, turns=turns,
                 handle_calls=handle_calls, guests=guests, sent=sent,
                 unspoken=unspoken)

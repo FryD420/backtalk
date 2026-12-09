@@ -59,6 +59,18 @@ check("1. reject_guest", ok({"control": {"action": "reject_guest", "request_id":
 check("1. enroll_open", ok({"control": {"action": "enroll_open", "window_id": "e-1a2b3c4d5e6f"}}) == (C("enroll_open", "e-1a2b3c4d5e6f"), None))
 check("5. guest actions refuse the wrong id field", ok({"control": {"action": "approve_guest", "prompt_id": "g-1"}})[1] == "bad control fields"
       and ok({"control": {"action": "enroll_open", "request_id": "e-1"}})[1] == "bad control fields")
+check("1. kid_mode on", ok({"control": {"action": "kid_mode", "on": True}}) == (C("kid_mode", "on"), None))
+check("1. kid_mode off", ok({"control": {"action": "kid_mode", "on": False}}) == (C("kid_mode", "off"), None))
+check("5. kid_mode needs a real bool 'on'",
+      all(ok({"control": {"action": "kid_mode", "on": v}})[1] == "bad control fields"
+          for v in (1, 0, "true", "on", None, [True])))
+check("5. kid_mode refuses a missing, extra or id field",
+      ok({"control": {"action": "kid_mode"}})[1] == "bad control fields"
+      and ok({"control": {"action": "kid_mode", "on": True, "x": 1}})[1] == "bad control fields"
+      and ok({"control": {"action": "kid_mode", "request_id": "on"}})[1] == "bad control fields")
+check("3. chat is never a control (kid mode words)",
+      all(type(ok({"text": w})[0]) is str
+          for w in ("kid mode off", "kid mode on", "kid_mode")))
 check("5. unknown action", ok({"control": {"action": "approve", "prompt_id": "p-1"}})[1] == "unknown control action")
 check("5. missing action", ok({"control": {"prompt_id": "p-1"}})[1] == "bad control fields")
 check("5. non-string action", ok({"control": {"action": 1, "prompt_id": "p-1"}})[1] == "bad control fields")
@@ -80,6 +92,10 @@ port = inbox.start(q, free_port(), log=lambda s: None,
 check("6. applied control replies ok", send(port, {"control": {"action": "allow", "prompt_id": "p-1"}}) == {"ok": True})
 check("6. refused control carries its error", send(port, {"control": {"action": "deny", "prompt_id": "nope"}})
       == {"ok": False, "error": "stale or unknown prompt id"})
+check("6. a kid_mode control reaches on_control, never the queue",
+      send(port, {"control": {"action": "kid_mode", "on": False}}) == {"ok": True}
+      and seen[-1] == C("kid_mode", "off"))
+seen.pop()
 check("6. nothing reached the chat queue", q.empty() and [c.id for c in seen] == ["p-1", "nope"])
 check("6. NUL text refused over the wire, nothing queued",
       send(port, {"text": "\u0000allow"}) == {"ok": False, "error": "text may not contain NUL"} and q.empty())

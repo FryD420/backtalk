@@ -4,13 +4,16 @@
 
 Every call utterance is verified first (verify(u) -> Verdict, injected:
 a stub "unsure" until voice ID lands, then the real verifier), then
-routed by callroute.route:
+routed by callroute.route with the call's kid mode:
 
   joe       verified Joe: handle(text, spoke_from=opened_at,
             source="call"), exactly the PTT path
   end_call  verified quit: ALSO through handle(source="call"), so a
             pending permission prompt keeps its priority; handle calls
             its end_call hook, which the wiring points at end_soon()
+  ignore    kid mode OFF (the default): any voice but Joe's verified
+            one. Logged with its anonymous label ("Voice N"), nothing
+            else: no reply, no mute, no guest brain
   mute      any voice may mute: floor.silence("superseded"), and a
             guest reply in flight is cancelled. Never Turns.stop, never
             a permission answer
@@ -23,13 +26,19 @@ routed by callroute.route:
             raises one guest request card (requests.new) and tells the
             phone {"guest_request": true}. Only Joe's tap runs anything.
 
+Kid mode (Task 2.5) starts OFF on every call (a new Call per call),
+is switched only by set_kid_mode() from the kid_mode inbox control (a
+tap, never a voice), stays as set for the whole call (no timeout) and
+is published in .voice_kid_mode. Switching it off mid guest reply cuts
+that reply. The mute/drop/guest rows run only while it is ON.
+
 The guest's reply runs as a task (like Turns.ask), so the call loop is
 never held up while the guest thinks. A new guest utterance replaces a
 reply still in flight. After every await, the call checks it is still
 live (and still the newest guest utterance) before it acts, so nothing
 starts after a hang-up. end(reason) cuts whatever is playing (reason
 "call_dropped"), stops the guest brain (its session is thrown away) and
-clears .voice_call. The guest feed is left alone: it stays visible until
+clears .voice_call and .voice_kid_mode. The guest feed is left alone: it stays visible until
 the next call start resets it.
 """
 import asyncio
@@ -50,6 +59,7 @@ class _Tap:
     def __init__(self, brain, floor):
         self.brain = brain
         self.passed = False
+        self.token = None             # the reply's floor token, once begun
         self._floor = floor
         self._chunker = Chunker(lambda *_: None)
 
@@ -57,7 +67,7 @@ class _Tap:
         # speak_reply calls floor.fg_begin() before it iterates, so this
         # is the reply's token. Once the floor is silenced (a mute, a
         # takeover) the rest is never spoken, so it is never fed either.
-        token = self._floor.fg_token
+        token = self.token = self._floor.fg_token
         async for raw in self.brain.ask_stream(text):
             said, dirs = self._chunker.clean(raw)
             if any(d.strip().lower() == PASS_TAG for d in dirs):
@@ -69,7 +79,7 @@ class _Tap:
 
 class Call:
     def __init__(self, device: str, mouth, floor, turns, handle,
-                 guest_factory, verify, requests, send=None):
+                 guest_factory, verify, requests, send=None, label=None):
         self.device = device
         self.mouth = mouth
         self.floor = floor
@@ -79,6 +89,11 @@ class Call:
         self.verify = verify
         self.requests = requests
         self._send = send             # callable(dict) to the phone, or None
+        # callable(u) -> "Voice N", the per-call anonymous label (the
+        # voice-ID task wires it); never called for Joe's verified voice
+        self._label = label
+        self.kid_mode = False         # every call starts with it off
+        self._tap = None              # the guest reply's _Tap, if any
         self.live = True
         self.ended_reason = None
         self.reply_task: asyncio.Task | None = None
@@ -103,9 +118,13 @@ class Call:
             verdict = "unsure"
         if not self.live:
             return
-        where = callroute.route(text, verdict, main.QUIT_PHRASES)
+        where = callroute.route(text, verdict, self.kid_mode,
+                                main.QUIT_PHRASES)
         if where in ("joe", "end_call"):
             await self.handle(text, spoke_from=u.opened_at, source="call")
+        elif where == "ignore":
+            # kid mode off: nothing at all, not even a mute
+            log(f"[call] ignored ({self._voice_label(u)}): {text}")
         elif where == "mute":
             # playback stops, and a guest reply stops generating; Joe's
             # turn (Turns) and any permission prompt are never touched
@@ -116,6 +135,34 @@ class Call:
             log(f"[call] dropped (unverified): {text}")
         else:
             await self._to_guest(text)
+
+    def _voice_label(self, u):
+        if self._label is None:
+            return "Voice ?"
+        try:
+            return str(self._label(u))
+        except Exception:
+            return "Voice ?"
+
+    # ---- kid mode (a tap) ------------------------------------------------
+
+    async def set_kid_mode(self, on: bool) -> None:
+        """The kid_mode control's one way in. Off mid guest reply cuts
+        the guest: its playback (only if the floor is still the guest's)
+        and its generation. Joe's reply and turn are never touched."""
+        if not self.live:
+            return
+        self.kid_mode = on is True
+        signals.kid_mode_set(self.kid_mode)
+        log(f"[call] kid mode {'on' if self.kid_mode else 'off'} (tap)")
+        if not self.kid_mode:
+            self._gen += 1            # a guest reply being set up never starts
+            task, tap = self.reply_task, self._tap
+            if (task is not None and not task.done() and tap is not None
+                    and tap.token is not None
+                    and tap.token == self.floor.fg_token):
+                self.floor.silence("superseded")
+            await self._cancel_reply()
 
     async def _to_guest(self, text):
         self.floor.silence("superseded")
@@ -143,7 +190,7 @@ class Call:
             return                  # never a fresh guest brain after hang-up
         if self._guest is None:
             self._guest = self.guest_factory()
-        tap = _Tap(self._guest, self.floor)
+        tap = self._tap = _Tap(self._guest, self.floor)
         try:
             await main.speak_reply(tap, self.floor, text)
         except asyncio.CancelledError:
@@ -182,6 +229,7 @@ class Call:
             return
         self.live = False
         self.ended_reason = reason
+        self.kid_mode = False         # it lives and dies with the call
         if self.floor.active():
             self.floor.silence("call_dropped")
         await self._cancel_reply()
@@ -192,4 +240,5 @@ class Call:
             except Exception as e:
                 log(f"[call] guest stop failed: {e!r}"[:200])
         signals.call_cleared()
+        signals.kid_mode_cleared()
         log(f"[call] ended ({reason})")

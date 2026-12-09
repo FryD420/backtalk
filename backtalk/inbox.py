@@ -26,12 +26,16 @@ Protocol: JSON Lines over TCP, one object per line, UTF-8.
   ->  {"control": {"action": "allow", "prompt_id": "p-1a2b3c4d5e6f"}}
   ->  {"control": {"action": "deny",  "prompt_id": "p-1a2b3c4d5e6f"}}
   ->  {"control": {"action": "stop",  "task_id": "a7f3c2"}}
+  ->  {"control": {"action": "kid_mode", "on": true}}
 Multi-line text collapses into one message, so a pasted block is one turn.
 A line carries text OR control, never both, and a control never touches
 the chat queue: it goes to the on_control handler, which applies it.
 ok on a control line means applied; ok on a text line still means queued.
 Inbox text never answers a waiting permission prompt (a typed "yes" is
 talking over the question); answer one with an allow/deny control line.
+Kid mode on a phone call is a TAP only: the kid_mode control ("on" a
+real JSON bool) is the one way to switch it. No text, typed or spoken,
+ever does.
 
 Loopback only, by construction, and off unless inbox_port is set.
 """
@@ -64,8 +68,8 @@ class InboxText(str):
 
 @dataclass(frozen=True)
 class Control:
-    action: str      # "allow" | "deny" | "stop" | "approve_guest" | "reject_guest" | "enroll_open"
-    id: str          # prompt id (allow/deny), task id (stop), request id (*_guest), window id (enroll_open)
+    action: str      # "allow" | "deny" | "stop" | "approve_guest" | "reject_guest" | "enroll_open" | "kid_mode"
+    id: str          # prompt id (allow/deny), task id (stop), request id (*_guest), window id (enroll_open), "on"/"off" (kid_mode)
 
 
 def _parse_control(ctl):
@@ -75,6 +79,12 @@ def _parse_control(ctl):
     action = ctl.get("action")
     if not isinstance(action, str):
         return None, "bad control fields"
+    if action == "kid_mode":
+        # a switch, not an id: "on" must be a real JSON bool (1, "true"
+        # and friends are refused, never guessed)
+        if set(ctl) != {"action", "on"} or not isinstance(ctl["on"], bool):
+            return None, "bad control fields"
+        return Control(action, "on" if ctl["on"] else "off"), None
     field = _CONTROL_FIELDS.get(action)
     if field is None:
         return None, "unknown control action"
