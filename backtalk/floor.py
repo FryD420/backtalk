@@ -307,6 +307,12 @@ class Floor:
                 if f.rec is not None and not f.rec.finished
                 and not f.rec.dropped]
 
+    @property
+    def fg_token(self) -> int:
+        """The current answer's token (read-only). It changes at every
+        fg_begin and every silence, so a reply can tell it was cut."""
+        return self._fg_token
+
     def active(self) -> bool:
         """Is anything of the floor's playing or waiting to?"""
         return bool(self._live() or self._fg_q or self._cur or self._queue

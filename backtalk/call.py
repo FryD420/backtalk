@@ -11,8 +11,9 @@ routed by callroute.route:
   end_call  verified quit: ALSO through handle(source="call"), so a
             pending permission prompt keeps its priority; handle calls
             its end_call hook, which the wiring points at end_soon()
-  mute      any voice may mute: floor.silence("superseded") and nothing
-            else. Never Turns.stop, never a permission answer
+  mute      any voice may mute: floor.silence("superseded"), and a
+            guest reply in flight is cancelled. Never Turns.stop, never
+            a permission answer
   drop      unverified words the console, a prompt or a quit would act
             on: logged, nothing else
   guest     unverified words: playback is silenced, the words go to the
@@ -24,7 +25,9 @@ routed by callroute.route:
 
 The guest's reply runs as a task (like Turns.ask), so the call loop is
 never held up while the guest thinks. A new guest utterance replaces a
-reply still in flight. end(reason) cuts whatever is playing (reason
+reply still in flight. After every await, the call checks it is still
+live (and still the newest guest utterance) before it acts, so nothing
+starts after a hang-up. end(reason) cuts whatever is playing (reason
 "call_dropped"), stops the guest brain (its session is thrown away) and
 clears .voice_call. The guest feed is left alone: it stays visible until
 the next call start resets it.
@@ -54,12 +57,12 @@ class _Tap:
         # speak_reply calls floor.fg_begin() before it iterates, so this
         # is the reply's token. Once the floor is silenced (a mute, a
         # takeover) the rest is never spoken, so it is never fed either.
-        token = self._floor._fg_token
+        token = self._floor.fg_token
         async for raw in self.brain.ask_stream(text):
             said, dirs = self._chunker.clean(raw)
             if any(d.strip().lower() == PASS_TAG for d in dirs):
                 self.passed = True
-            if said and self._floor._fg_token == token:
+            if said and self._floor.fg_token == token:
                 signals.guest_feed("jarvis", said)
             yield raw
 
@@ -81,6 +84,7 @@ class Call:
         self.reply_task: asyncio.Task | None = None
         self.end_task: asyncio.Task | None = None
         self._guest = None
+        self._gen = 0                 # bumps per guest utterance
 
     # ---- one utterance ---------------------------------------------------
 
@@ -103,7 +107,11 @@ class Call:
         if where in ("joe", "end_call"):
             await self.handle(text, spoke_from=u.opened_at, source="call")
         elif where == "mute":
+            # playback stops, and a guest reply stops generating; Joe's
+            # turn (Turns) and any permission prompt are never touched
             self.floor.silence("superseded")
+            self._gen += 1            # a guest reply still being set up
+            await self._cancel_reply()  # never starts either
         elif where == "drop":
             log(f"[call] dropped (unverified): {text}")
         else:
@@ -112,7 +120,13 @@ class Call:
     async def _to_guest(self, text):
         self.floor.silence("superseded")
         signals.guest_feed("guest", text)
+        self._gen += 1
+        gen = self._gen
         await self._cancel_reply()
+        # the await above can let end() (or a newer guest utterance) in:
+        # never start a reply for a call that is over, or a stale one
+        if not self.live or gen != self._gen:
+            return
         self.reply_task = asyncio.create_task(self._guest_reply(text))
 
     async def _cancel_reply(self):
@@ -125,6 +139,8 @@ class Call:
                 pass
 
     async def _guest_reply(self, text):
+        if not self.live:
+            return                  # never a fresh guest brain after hang-up
         if self._guest is None:
             self._guest = self.guest_factory()
         tap = _Tap(self._guest, self.floor)
@@ -135,7 +151,8 @@ class Call:
         except Exception as e:
             log(f"[call] guest reply failed: {e!r}"[:200])
         finally:
-            # a tag already said is a card, even if the reply was cut
+            # a tag already STREAMED (seen in the brain's output, spoken
+            # or not) is a card, even if the reply was then cut
             if tap.passed:
                 self._raise_card(text)
 

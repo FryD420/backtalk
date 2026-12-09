@@ -243,7 +243,111 @@ async def scenarios():
     await h["call"].end("hangup")
     await d["call"].end("hangup")
     await e["call"].end("hangup")
+
+    # --- I: end() lands while on_utterance is inside _cancel_reply ------
+    i = build("unsure")
+    ci = i["call"]
+    release = asyncio.Event()
+    StepGuest.scripts = [["One moment.", ("hang", release)],
+                         ["Second answer."]]
+    ci.guest_factory = step_factory(i["guests"])
+    await ci.on_utterance(utt(), "tell me a story")
+    await spin()                              # reply streaming, then stuck
+    second = asyncio.create_task(ci.on_utterance(utt(), "and another"))
+    await spin()                              # now inside _cancel_reply
+    inside = second.done() is False
+    queued_before = list(i["mouth"].enqueued)
+    await ci.end("hangup")
+    release.set()
+    await second
+    await spin()
+    out["I"] = dict(inside=inside, guests=len(i["guests"]),
+                    all_stopped=all(g.stopped for g in i["guests"]),
+                    enqueued_after=i["mouth"].enqueued[len(queued_before):],
+                    task_idle=ci.reply_task is None or ci.reply_task.done())
+
+    # --- J: a new guest utterance cancels the reply in flight -----------
+    signals.guest_feed_reset()
+    j = build("unsure")
+    cj = j["call"]
+    let_go = asyncio.Event()
+    let_go.set()                    # a cancel lands at once
+    StepGuest.scripts = [["First part.", ("hang", let_go), "Stale tail."],
+                         ["New answer."]]
+    cj.guest_factory = step_factory(j["guests"])
+    await cj.on_utterance(utt(), "question one")
+    await spin()
+    await cj.on_utterance(utt(), "question two")
+    await settle(cj)
+    g0 = j["guests"][0]
+    out["J"] = dict(guests=len(j["guests"]), lock_free=not g0.lock.locked(),
+                    queue=[rec.text for rec in j["mouth"].queue],
+                    feed=[(r["who"], r["text"]) for r in feed_lines()])
+    await cj.end("hangup")
+
+    # --- K: a mute mid-reply stops the reply and feeds nothing more -----
+    signals.guest_feed_reset()
+    k = build("unsure")
+    ck = k["call"]
+    go = asyncio.Event()
+    StepGuest.scripts = [["Hello there.", ("wait", go), "Muted tail."]]
+    ck.guest_factory = step_factory(k["guests"])
+    await ck.on_utterance(utt(), "hi jarvis friend")
+    await spin()
+    task = ck.reply_task
+    await ck.on_utterance(utt(), "stop")
+    go.set()
+    await spin()
+    out["K"] = dict(cancelled=task.cancelled(),
+                    feed=[(r["who"], r["text"]) for r in feed_lines()],
+                    spoken=list(k["mouth"].enqueued),
+                    idle=k["mouth"].outstanding == 0)
+    await ck.end("hangup")
     return out
+
+
+class StepGuest(FakeGuest):
+    """Each ask plays the next script in StepGuest.scripts: sentences,
+    plus ("hang", ev): block forever and, when cancelled, wait for ev
+    before the cancel lands; ("wait", ev): block until ev is set. Holds a
+    lock per turn, like GuestBrain."""
+    scripts: list = []
+
+    def __init__(self):
+        super().__init__()
+        self.lock = asyncio.Lock()
+
+    async def ask_stream(self, text):
+        self.asked.append(text)
+        steps = StepGuest.scripts.pop(0) if StepGuest.scripts else []
+        async with self.lock:
+            for s in steps:
+                if isinstance(s, tuple):
+                    kind, ev = s
+                    if kind == "wait":
+                        await ev.wait()
+                        continue
+                    try:
+                        await asyncio.Future()
+                    except asyncio.CancelledError:
+                        await ev.wait()
+                        raise
+                else:
+                    await asyncio.sleep(0)
+                    yield s
+
+
+def step_factory(guests):
+    def make():
+        g = StepGuest()
+        guests.append(g)
+        return g
+    return make
+
+
+async def spin(n=20):
+    for _ in range(n):
+        await asyncio.sleep(0)
 
 
 r = asyncio.run(scenarios())
@@ -296,6 +400,27 @@ check("6c. end mid-reply silences with call_dropped",
 H = r["H"]
 check("6d. a verify that raises fails closed (guest, never handle)",
       H["handle_calls"] == [] and H["asked"] == ["what's on today"])
+
+I = r["I"]
+check("8. end() while on_utterance is inside _cancel_reply: no new guest, "
+      "none left running, nothing enqueued after the hang-up",
+      I["inside"] and I["guests"] == 1 and I["all_stopped"]
+      and I["enqueued_after"] == [] and I["task_idle"])
+J = r["J"]
+check("9. a new guest utterance cancels the reply in flight: lock "
+      "released, mouth carries only the new reply, no stale tail fed",
+      J["guests"] == 1 and J["lock_free"] and J["queue"] == ["New answer."]
+      and J["feed"] == [("guest", "question one"),
+                        ("jarvis", "First part."),
+                        ("guest", "question two"),
+                        ("jarvis", "New answer.")])
+K = r["K"]
+check("10. a mute mid-reply cancels the reply; the rest is never fed or "
+      "spoken",
+      K["cancelled"] and K["idle"]
+      and K["feed"] == [("guest", "hi jarvis friend"),
+                        ("jarvis", "Hello there.")]
+      and K["spoken"] == ["Hello there."])
 
 new_files = ((set(os.listdir(tmp)) - tmp_before)
              | (set(os.listdir(os.getcwd())) - cwd_before))
