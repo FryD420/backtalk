@@ -147,9 +147,13 @@ class Call:
     # ---- kid mode (a tap) ------------------------------------------------
 
     async def set_kid_mode(self, on: bool) -> None:
-        """The kid_mode control's one way in. Off mid guest reply cuts
-        the guest: its playback (only if the floor is still the guest's)
-        and its generation. Joe's reply and turn are never touched."""
+        """The kid_mode control's one way in. Off cuts the guest: its
+        generation if still running, and its playback even after the
+        generation finished (speak_reply returns at fg_done while the
+        queued chunks still play under the same token). The floor is
+        silenced only while it still holds the guest reply's token: any
+        reply of Joe's calls fg_begin, which bumps the token, so Joe's
+        reply and turn are never touched."""
         if not self.live:
             return
         self.kid_mode = on is True
@@ -157,10 +161,10 @@ class Call:
         log(f"[call] kid mode {'on' if self.kid_mode else 'off'} (tap)")
         if not self.kid_mode:
             self._gen += 1            # a guest reply being set up never starts
-            task, tap = self.reply_task, self._tap
-            if (task is not None and not task.done() and tap is not None
-                    and tap.token is not None
-                    and tap.token == self.floor.fg_token):
+            tap = self._tap
+            if (tap is not None and tap.token is not None
+                    and tap.token == self.floor.fg_token
+                    and self.floor.active()):
                 self.floor.silence("superseded")
             await self._cancel_reply()
 
@@ -199,7 +203,9 @@ class Call:
             log(f"[call] guest reply failed: {e!r}"[:200])
         finally:
             # a tag already STREAMED (seen in the brain's output, spoken
-            # or not) is a card, even if the reply was then cut
+            # or not) is a card, even if the reply was then cut, by a
+            # mute or by the kid-mode off tap. Harmless: approving the
+            # card still needs Joe's own tap.
             if tap.passed:
                 self._raise_card(text)
 

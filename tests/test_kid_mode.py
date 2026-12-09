@@ -137,7 +137,7 @@ def build(verdict):
                       guest_factory, verify, GuestRequests(),
                       send=lambda m: None, label=lambda u: "Voice 1")
     return dict(call=c, mouth=mouth, floor=floor, turns=turns,
-                handle_calls=handle_calls, guests=guests)
+                handle_calls=handle_calls, guests=guests, unspoken=unspoken)
 
 
 def joe_reply_playing(b):
@@ -281,6 +281,59 @@ async def scenarios():
     await cm.end("hangup")
     main.CURRENT_CALL["call"] = None
 
+    # --- 5e: off after the guest finished GENERATING, audio still queued
+    signals.guest_feed_reset()
+    n = build("unsure")
+    cn = n["call"]
+    main.CURRENT_CALL["call"] = cn
+    await main.apply_control(inbox.Control("kid_mode", "on"), brain=None)
+
+    class ChattyGuest(FakeGuest):
+        async def ask_stream(self, text):
+            self.asked.append(text)
+            for s in ("One.", "Two is here.", "Three is here.",
+                      "Four is here.", "Five is here."):
+                await asyncio.sleep(0)
+                yield s
+    cn.guest_factory = lambda: (n["guests"].append(ChattyGuest())
+                                or n["guests"][-1])
+    await cn.on_utterance(utt(), "tell me everything")
+    await settle(cn)                    # generation done, audio queued
+    before = dict(done=cn.reply_task.done(),
+                  outstanding=n["mouth"].outstanding,
+                  shut_ups=n["mouth"].shut_ups,
+                  active=n["floor"].active())
+    enq_before = len(n["mouth"].enqueued)
+    await main.apply_control(inbox.Control("kid_mode", "off"), brain=None)
+    for _ in range(10):                 # let anything left try to play
+        n["mouth"].finish()
+        n["floor"].pump()
+    await spin()
+    out["5e"] = dict(before=before, shut_ups=n["mouth"].shut_ups,
+                     outstanding=n["mouth"].outstanding,
+                     active=n["floor"].active(),
+                     enqueued_after=n["mouth"].enqueued[enq_before:],
+                     unspoken=[(r["reason"], r["text"])
+                               for r in n["unspoken"].records])
+    await cn.end("hangup")
+    main.CURRENT_CALL["call"] = None
+
+    # --- 5f: off while JOE's reply plays (after a finished guest reply) --
+    signals.guest_feed_reset()
+    f = build("unsure")
+    cf = f["call"]
+    main.CURRENT_CALL["call"] = cf
+    await main.apply_control(inbox.Control("kid_mode", "on"), brain=None)
+    await cf.on_utterance(utt(), "hello")
+    await settle(cf)
+    joe_reply_playing(f)                # a new fg_begin: Joe's token
+    fb = (f["mouth"].outstanding, f["mouth"].shut_ups)
+    await main.apply_control(inbox.Control("kid_mode", "off"), brain=None)
+    out["5f"] = dict(before=fb, after=(f["mouth"].outstanding,
+                                       f["mouth"].shut_ups))
+    await cf.end("hangup")
+    main.CURRENT_CALL["call"] = None
+
     # --- 6: inbox TEXT "kid mode off" changes nothing -------------------
     t = build("unsure")
     t["call"].kid_mode = True
@@ -395,6 +448,22 @@ o = r["5b"]
 check("5d. switching kid mode off mid guest reply cuts the guest",
       o["cancelled"] and o["idle"] and o["kid"] is False
       and "Tail after the switch." not in o["spoken"])
+o = r["5e"]
+check("5e. off after the guest finished generating still cuts its queued "
+      "audio: shut_ups up, nothing outstanding, the rest filed as "
+      "'superseded' and never spoken",
+      o["before"]["done"] and o["before"]["outstanding"] > 0
+      and o["before"]["active"]
+      and o["shut_ups"] > o["before"]["shut_ups"]
+      and o["outstanding"] == 0 and not o["active"]
+      and o["enqueued_after"] == []
+      and any(reason == "superseded" and "Five is here." in text
+              for reason, text in o["unspoken"]))
+if not o["outstanding"] == 0:
+    print("   5e:", o)
+o = r["5f"]
+check("5f. off while Joe's reply plays never cuts Joe",
+      o["before"][0] > 0 and o["after"] == o["before"])
 o = r[6]
 check("6. inbox TEXT 'kid mode off' changes nothing",
       o["replies"] == [{"ok": True}, {"ok": True}] and o["controls"] == []
