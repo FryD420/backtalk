@@ -117,6 +117,7 @@ TEXTS = {
     103: "tell me a long story",     # Joe
     110: "enroll me please",         # Joe, inside the enrollment window
     201: "hello",                    # a stranger
+    202: "stop",                     # a stranger
 }
 
 
@@ -466,6 +467,40 @@ async def scenario():
                     live=call is not None and call.live
                     and os.path.exists(signals._CALL_FILE))
 
+    # 18-20. a desk reply on the PC is never cut by the caller's non-Joe
+    # lines: a guest "stop" mutes only the call, the guest's answer and a
+    # CALL_SAY line wait for the desk reply, then play on the phone
+    un_before = len(unspoken_lines())
+    cut_before = len(m.cut)
+    m.paused = True
+    FakeClient.on_query = full_answer("Desk answer one. Desk answer two.")
+    PTT["ptt"].presses.put(True)
+    await until(lambda: any(t.startswith("Desk answer") for t in m.enqueued))
+    await asyncio.sleep(0.1)
+    desk_q = [r.text for r in m.queue]
+    asked_n = len(guest_asked())
+    n_log = len(m.log)
+    p.say(202)
+    await asyncio.sleep(0.4)
+    p.say(201)
+    await asyncio.sleep(0.4)
+    main.CALL_SAY["fn"]("The boss said yes.")
+    await asyncio.sleep(0.3)
+    R["busy"] = dict(desk_q=desk_q,
+                     queue=[r.text for r in m.queue],
+                     cut=m.cut[cut_before:],
+                     asked=guest_asked()[asked_n:],
+                     unspoken=unspoken_lines()[un_before:],
+                     pc=isinstance(m.sink, PcSink))
+    m.paused = False
+    await until(lambda: any(t == "The boss said yes." for t, _ in m.log[n_log:])
+                and any(t == "Hi there, nice to meet you."
+                        for t, _ in m.log[n_log:]))
+    await quiet(m)
+    R["busy_after"] = dict(log=[(t, type(s_).__name__)
+                                for t, s_ in m.log[n_log:]],
+                           asked=guest_asked()[asked_n:])
+
     # 5. verified quit ends the CALL, never the voice line
     p.say(102)
     await until(lambda: p.got and p.got[-1].get("call") == "ended")
@@ -531,6 +566,11 @@ async def scenario():
     except Exception as e:
         R["amain_exit"] = repr(e)
     PTT["ptt"].presses.put(True)          # release the key waiter thread
+    try:
+        socket.create_connection(("127.0.0.1", PORT), timeout=1).close()
+        R["listener_stopped"] = False
+    except OSError:
+        R["listener_stopped"] = True
     play.cancel()
     R["phone_sink_type"] = type(phone_sink)
     return R
@@ -610,6 +650,30 @@ check("12. PTT press during a call is handled as today and its reply plays "
 check("13. the voice line keeps running after a drop and closes cleanly",
       R["loop_alive"] and R["amain_exit"] is True)
 
+B = R["busy"]
+check("18. a guest 'stop' and a guest utterance during a desk reply cut "
+      "nothing of it",
+      B["desk_q"] and B["queue"] == B["desk_q"] and B["cut"] == []
+      and B["pc"]
+      and not any("Desk answer" in u["text"] for u in B["unspoken"]))
+check("19. the guest's answer and a CALL_SAY line wait while the desk "
+      "reply plays (the guest is not even asked yet)",
+      B["asked"] == [] and "The boss said yes." not in B["queue"])
+BA = R["busy_after"]
+_desk = [k for t, k in BA["log"] if t.startswith("Desk answer")]
+_call = [k for t, k in BA["log"]
+         if t in ("The boss said yes.", "Hi there, nice to meet you.")]
+_order = [t for t, _ in BA["log"]]
+check("20. then the desk reply finishes on the PC and both caller lines "
+      "play on the phone, after it",
+      _desk and all(k == "PcSink" for k in _desk)
+      and len(_call) == 2 and all(k == "PhoneSink" for k in _call)
+      and BA["asked"] == ["hello"]
+      and max(i for i, t in enumerate(_order) if t.startswith("Desk"))
+      < min(i for i, t in enumerate(_order)
+            if t in ("The boss said yes.", "Hi there, nice to meet you.")))
+check("21. shutdown stops the phone line listener",
+      R["listener_stopped"] is True)
 check("14. GUEST_REQUESTS.expire rides the heartbeat tick",
       R["tick"] is True)
 check("15. CALL_SAY never blocks and speaks on the phone sink",

@@ -94,7 +94,7 @@ class _Tap:
 class Call:
     def __init__(self, device: str, mouth, floor, turns, handle,
                  guest_factory, verify, requests, send=None, claim=None,
-                 on_air=None, on_end=None):
+                 on_air=None, on_end=None, wait_air=None):
         self.device = device
         self.mouth = mouth
         self.floor = floor
@@ -113,6 +113,11 @@ class Call:
         # on_end(call): told once end() has finished (the wiring then
         # restores the PC sink and, for a quit, closes the line)
         self._on_end = on_end
+        # wait_air(): async; returns once the call may have the speaker
+        # WITHOUT taking it from anyone (a desk reply on the PC finishes
+        # first) and the mouth is on this call's sink. Only Joe's verified
+        # turn may take the floor from the PC; a guest reply waits here.
+        self._wait_air = wait_air
         # the per-call anonymous labels ("Voice N"): in memory, one set
         # per call, asked only about voices that are not Joe's, wiped
         # in end()
@@ -162,14 +167,16 @@ class Call:
             log(f"[call] ignored ({self.voices.label(vec)}): {text}")
         elif where == "mute":
             # playback stops, and a guest reply stops generating; Joe's
-            # turn (Turns) and any permission prompt are never touched
-            self.floor.silence("superseded")
+            # turn (Turns) and any permission prompt are never touched.
+            # Only the CALL's playback: a desk reply on the PC is not
+            # the caller's to mute.
+            if self._on_air():
+                self.floor.silence("superseded")
             self._gen += 1            # a guest reply still being set up
             await self._cancel_reply()  # never starts either
         elif where == "drop":
             log(f"[call] dropped (unverified): {text}")
         else:
-            self._claim()
             await self._to_guest(text, self.voices.label(vec))
 
     # ---- kid mode (a tap) ------------------------------------------------
@@ -197,7 +204,10 @@ class Call:
             await self._cancel_reply()
 
     async def _to_guest(self, text, voice="Voice ?"):
-        self.floor.silence("superseded")
+        if self._on_air():
+            # the call's own playback only; a desk reply on the PC is
+            # left alone and the guest's answer waits for it (wait_air)
+            self.floor.silence("superseded")
         log(f"[guest] {voice}: {text}")
         signals.guest_feed("guest", text, voice=voice)
         self._gen += 1
@@ -221,6 +231,10 @@ class Call:
     async def _guest_reply(self, text):
         if not self.live:
             return                  # never a fresh guest brain after hang-up
+        if self._wait_air is not None:
+            await self._wait_air()  # a desk reply on the PC goes first
+            if not self.live:
+                return
         if self._guest is None:
             self._guest = self.guest_factory()
         tap = self._tap = _Tap(self._guest, self.floor)
@@ -328,17 +342,32 @@ class PhoneCalls:
     and the line it returns is spoken on the phone. The desk window is
     opened only by the enroll_open control (desktop Settings); a
     {"enroll": "car"} frame on a live call opens a car window, which
-    only ever adds samples that already match.
+    only ever adds samples that already match. While EITHER window is
+    open (up to 5 minutes) it takes EVERY call utterance, Joe's
+    "goodbye jarvis" included, and a car utterance that does not verify
+    is simply dropped (fail closed): hang up from the phone's own UI.
 
-    WHICH SINK. A call start puts the mouth on the call's PhoneSink.
-    Replies to phone utterances (Joe's turns, the guest's answers),
-    enrollment lines and CALL_SAY lines claim the phone sink; a PTT press
-    or open-mic utterance at the desk during a call takes the PC sink
-    (Joe, 2026-12-09), and the next phone utterance takes it back.
-    Typed and inbox lines leave the sink where it is. Switching sinks
-    takes the floor first (what was cut goes to .voice_unspoken). The PC
-    sink is the Mouth's own PcSink, kept and reused (audio law #1: one
-    long-lived output stream), never a fresh one.
+    WHICH SINK. A call start puts the mouth on the call's PhoneSink. A
+    PTT press or open-mic utterance at the desk during a call takes the
+    PC sink (Joe, 2026-12-09); typed and inbox lines leave the sink where
+    it is. Only a VERIFIED Joe utterance on the phone may take the floor
+    back from a desk reply (Joe talking over himself, as at the desk;
+    what was cut goes to .voice_unspoken). Everything else meant for the
+    caller, the guest's answer, an enrollment line, a CALL_SAY line,
+    WAITS while a desk reply is thinking or playing on the PC (wait_air,
+    a pending list for lines) and then plays on the phone: never cut,
+    never lost. A guest "stop" mutes only the call's own playback. The
+    phone's ears are gated (no barge-in) only while the mouth speaks ON
+    THE PHONE: a reply on the PC speakers is not the phone mic's echo.
+    The PC sink is the Mouth's own PcSink, kept and reused (audio law
+    #1: one long-lived output stream), never a fresh one.
+
+    SENDS are bound to the call (PhoneLine.bind_current inside on_start):
+    a replaced call's state frames, guest-card ping and PhoneSink audio
+    go nowhere instead of reaching the newer connection.
+
+    VOICE ID DOWN (the verifier failed to build at boot): verifier is
+    None and every verdict is "unsure" (fail closed); enrollment is None.
 
     THE END (hang-up, quit, socket lost, replaced, shutdown): the listen
     is aborted and the source closed; if a reply of Joe's was going to
@@ -384,6 +413,10 @@ class PhoneCalls:
         self._events: asyncio.Queue | None = None
         self._task = None
         self._unstate = None
+        self._send_json = None           # the live call's bound senders
+        self._send_audio = None
+        self._pending: list = []         # caller lines waiting for the air
+        self._flusher = None
         self.line = line_factory(port, self._on_start, self._on_audio,
                                  self._on_control, self._on_close, log=log)
 
@@ -400,7 +433,7 @@ class PhoneCalls:
         """The voice line is closing: end the call ("shutdown")."""
         call = self.call
         try:
-            self.line.close_current("shutdown")
+            self.line.stop("shutdown")   # no new calls; the live one ends
         except Exception as e:
             log(f"[call] could not close the line: {e!r}"[:200])
         if call is not None:
@@ -430,12 +463,14 @@ class PhoneCalls:
 
     def _on_start(self, device):
         src = PhoneSource()
+        # bound to THIS connection (we are inside PhoneLine's on_start)
+        send_json, send_audio = self.line.bind_current()
         with self._lock:
             self._line_seq += 1
             seq = self._line_seq
             self._src_live = src
-        self.line.send_json({"call": "started"})
-        self._post(("start", seq, device, src))
+        send_json({"call": "started"})
+        self._post(("start", seq, device, src, send_json, send_audio))
 
     def _on_audio(self, seq, pcm):
         src = self._src_live
@@ -481,23 +516,24 @@ class PhoneCalls:
             except Exception as e:
                 log(f"[call] line event {ev[0]} failed: {e!r}"[:200])
 
-    async def _begin(self, seq, device, src):
+    async def _begin(self, seq, device, src, send_json, send_audio):
         if self.call is not None:
             # the old call is fully over BEFORE the new one is published
             # (else its late kid_mode_cleared would wipe the new 'on')
             await self._finish(self.call, "replaced")
         call = Call(device, self.mouth, self.floor, self.turns, None,
                     self._guest_factory or _default_guest, self._verify,
-                    self.requests, send=self.line.send_json,
+                    self.requests, send=send_json,
                     claim=self._claim,
                     on_air=lambda: self.mouth.sink is self.phone_sink,
-                    on_end=lambda c: self._post(("ended", c)))
+                    on_end=lambda c: self._post(("ended", c)),
+                    wait_air=self._wait_air)
         # handle()'s end_call hook: a verified quit ends THIS call
         call.handle = self.make_handle(lambda: call.end_soon("quit"))
         self.call, self._call_seq, self.source = call, seq, src
+        self._send_json, self._send_audio = send_json, send_audio
         self.ears = (self._ears_factory or Ears)()
-        self.phone_sink = self._sink_factory(self.line.send_audio,
-                                             self.line.send_json)
+        self.phone_sink = self._sink_factory(send_audio, send_json)
         self._use_sink(self.phone_sink)
         signals.call_live(device, time.time())
         signals.guest_feed_reset()
@@ -533,6 +569,11 @@ class PhoneCalls:
         if self.mouth.sink is not self.pc_sink:
             self.mouth.set_sink(self.pc_sink)
         self.phone_sink = None
+        self._send_json = self._send_audio = None
+        if self._pending:
+            log(f"[call] {len(self._pending)} line(s) for the caller "
+                f"never said: the call ended")
+            self._pending = []
         if main.CURRENT_CALL["call"] is call:
             main.CURRENT_CALL["call"] = None
         if main.CALL_SAY["fn"] == self.say_soon:
@@ -572,6 +613,24 @@ class PhoneCalls:
         self.mouth.set_sink(sink)
 
     def _claim(self):
+        """Verified Joe only: takes the floor, even from a desk reply."""
+        if self.call is not None and self.call.live:
+            self._use_sink(self.phone_sink)
+
+    def _desk_busy(self) -> bool:
+        """A desk reply is thinking or playing on the PC speakers."""
+        if self.mouth.sink is not self.pc_sink:
+            return False
+        return bool(self.floor.active() or self.mouth.speaking
+                    or (self.turns is not None and self.turns.busy))
+
+    async def _wait_air(self):
+        """For the caller's non-Joe lines: wait out a desk reply, never
+        cut it, then put the mouth on the phone (nothing is playing by
+        then, so nothing is taken from anyone)."""
+        while (self.call is not None and self.call.live
+               and self._desk_busy()):
+            await asyncio.sleep(0.05)
         if self.call is not None and self.call.live:
             self._use_sink(self.phone_sink)
 
@@ -586,8 +645,9 @@ class PhoneCalls:
         self.mouth.set_sink(self.pc_sink)
 
     def _forward_state(self, name):
-        if name in PHONE_STATES:
-            self.line.send_json({"state": name})
+        send = self._send_json
+        if name in PHONE_STATES and send is not None:
+            send({"state": name})
 
     def say_soon(self, text):
         """main.CALL_SAY: speak a line on the call. Never blocks, from any
@@ -598,13 +658,28 @@ class PhoneCalls:
             log(f"[call] could not queue a line: {e!r}"[:200])
 
     def _say(self, text):
+        """A line for the caller (CALL_SAY, enrollment). Waits, in order,
+        while a desk reply has the PC speakers; then plays on the phone."""
         if self.call is None or not self.call.live or not text:
             return
-        self._use_sink(self.phone_sink)
-        self.mouth.say(text)
+        self._pending.append(text)
+        if self._flusher is None or self._flusher.done():
+            self._flusher = asyncio.get_running_loop().create_task(
+                self._flush_pending())
+
+    async def _flush_pending(self):
+        await self._wait_air()
+        lines, self._pending = self._pending, []
+        if self.call is None or not self.call.live:
+            return                   # _finish already logged them
+        for t in lines:
+            self.mouth.say(t)
 
     def _verify(self, u):
-        """verify for Call: Verifier.assess, (verdict, embedding)."""
+        """verify for Call: Verifier.assess, (verdict, embedding). No
+        verifier (voice ID failed at boot): unsure, fail closed."""
+        if self.verifier is None:
+            return "unsure", None
         return self.verifier.assess(u.pcm, u.speech_s)
 
     # ---- the ear: one waiter, one branch in amain ----------------------
@@ -631,7 +706,8 @@ class PhoneCalls:
     def _listen(self, g, ears, src):
         """Executor thread: one utterance, transcribed or enrolled."""
         u = ears.endpoint(
-            src, gate=lambda: (not self.barge_in) and self.mouth.speaking,
+            src, gate=lambda: ((not self.barge_in) and self.mouth.speaking
+                               and self.mouth.sink is self.phone_sink),
             abort=lambda: self._gen != g)
         if u is None or self._gen != g:
             return g, None, None

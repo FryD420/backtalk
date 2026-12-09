@@ -274,6 +274,7 @@ class PhoneLine:
         self._pending = threading.Semaphore(MAX_PENDING)
         self._srv = None
         self.address = None
+        self._starting = threading.local()   # the conn on_start is for
 
     # ---- listening ---------------------------------------------------
 
@@ -439,7 +440,11 @@ class PhoneLine:
         if old is not None:
             self._end(old, "replaced")
         self._log(f"[phoneline] call started ({device})")
-        self._call("on_start", self._on_start, device)
+        self._starting.conn = conn
+        try:
+            self._call("on_start", self._on_start, device)
+        finally:
+            self._starting.conn = None
 
     def _audio(self, conn, payload):
         seq, pcm = decode_audio(payload)
@@ -497,6 +502,49 @@ class PhoneLine:
         except (WireError, TypeError, ValueError) as e:
             self._log(f"[phoneline] send_audio refused ({e})")
             return False
+
+    def bind_current(self):
+        """(send_json, send_audio) bound to ONE call: called inside
+        on_start they reach exactly the connection that started, and
+        after that call has ended (replaced, hung up) they return False
+        and send nothing, so an old call's frames never reach a newer
+        connection. Outside on_start they bind the current call (None
+        bound: always False). Never block or raise."""
+        conn = getattr(self._starting, "conn", None)
+        if conn is None:
+            with self._lock:
+                conn = self._current
+
+        def send(data):
+            if conn is None or conn.ended:
+                return False
+            return conn.put(data)
+
+        def send_json(obj):
+            try:
+                return send(encode_json(obj))
+            except (WireError, TypeError, ValueError) as e:
+                self._log(f"[phoneline] send_json refused ({e})")
+                return False
+
+        def send_audio(seq, pcm):
+            try:
+                return send(encode_audio(seq, pcm))
+            except (WireError, TypeError, ValueError) as e:
+                self._log(f"[phoneline] send_audio refused ({e})")
+                return False
+        return send_json, send_audio
+
+    def stop(self, reason="shutdown"):
+        """Stop listening (the accept thread ends) and end the live call.
+        Never raises; calling it twice is harmless."""
+        srv, self._srv = self._srv, None
+        if srv is not None:
+            try:
+                srv.close()
+            except OSError:
+                pass
+        self.close_current(reason)
 
     def close_current(self, reason):
         """End the live call: {"call": "ended", "reason": reason}, then

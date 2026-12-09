@@ -1152,14 +1152,26 @@ async def amain():
     # never audio; the model loads lazily on the first phone utterance).
     # Its status file is republished NOW, before the heartbeat, so a
     # dead process's window never shows beside a live heartbeat.
-    from backtalk import voiceid
-    verifier = voiceid.Verifier(voiceid.WeSpeakerEmbedder(),
-                                CFG["voiceprint_path"],
-                                CFG["voiceid_accept"], CFG["voiceid_reject"],
-                                CFG["voiceid_min_speech_s"])
-    enrollment = voiceid.Enrollment(verifier)
-    ENROLLMENT["obj"] = enrollment
-    enrollment.publish()
+    # NEVER FATAL: a bad voiceid_* value or a broken voiceid module
+    # leaves voice ID off (every phone verdict unsure, fail closed, no
+    # enrollment) and the desktop voice line boots exactly as before.
+    verifier = enrollment = None
+    ENROLLMENT["obj"] = None
+    try:
+        from backtalk import voiceid
+        verifier = voiceid.Verifier(voiceid.WeSpeakerEmbedder(),
+                                    CFG["voiceprint_path"],
+                                    CFG["voiceid_accept"],
+                                    CFG["voiceid_reject"],
+                                    CFG["voiceid_min_speech_s"])
+        enrollment = voiceid.Enrollment(verifier)
+        ENROLLMENT["obj"] = enrollment
+        enrollment.publish()
+    except Exception as e:
+        verifier = enrollment = None
+        ENROLLMENT["obj"] = None
+        log(f"[voiceid] voice ID is off this session ({e!r}"[:200]
+            + "): every phone voice is unverified")
     # The bus heartbeat (.voice_heartbeat, every ~2 s) starts NOW, on
     # this loop, so the face reads LINK LIVE from the first second of
     # boot and LOST the moment this process dies or the loop wedges.
@@ -1454,18 +1466,26 @@ async def amain():
     # THE PHONE LINE (config phone_line_port, 0 = off, the default): a
     # call is a second ear and a second mouth, every utterance verified
     # (backtalk/call.py, PhoneCalls). Off, nothing below changes.
+    # NEVER FATAL: a bad port value or a failure building the phone line
+    # leaves phone calls off and the desktop line exactly as it was.
     phone = None
-    if int(CFG.get("phone_line_port") or 0) > 0:
-        from backtalk.call import PhoneCalls
-        phone = PhoneCalls(
-            CFG["phone_line_port"], mouth=mouth, floor=floor, turns=turns,
-            make_handle=lambda end_call: make_handler(
-                turns, floor, mouth, run_console, end_call=end_call),
-            verifier=verifier, enrollment=enrollment,
-            requests=GUEST_REQUESTS,
-            barge_in=bool(CFG.get("phone_barge_in")))
-        phone_ref[0] = phone
-        phone.start(asyncio.get_running_loop())
+    try:
+        if int(CFG.get("phone_line_port") or 0) > 0:
+            from backtalk.call import PhoneCalls
+            phone = PhoneCalls(
+                CFG["phone_line_port"], mouth=mouth, floor=floor,
+                turns=turns,
+                make_handle=lambda end_call: make_handler(
+                    turns, floor, mouth, run_console, end_call=end_call),
+                verifier=verifier, enrollment=enrollment,
+                requests=GUEST_REQUESTS,
+                barge_in=bool(CFG.get("phone_barge_in")))
+            phone.start(asyncio.get_running_loop())
+            phone_ref[0] = phone
+    except Exception as e:
+        phone = None
+        phone_ref[0] = None
+        log(f"[call] phone calls are off this session ({e!r}"[:200] + ")")
     call_fut: asyncio.Future | None = None
 
     try:
