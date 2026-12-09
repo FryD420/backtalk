@@ -55,6 +55,7 @@ import shutil
 import sys
 import tempfile
 import threading
+from typing import Protocol
 
 import numpy as np
 import sounddevice as sd
@@ -400,6 +401,97 @@ class _Render:
         self.dropped = False
 
 
+class Sink(Protocol):
+    """Where the mouth's audio goes. The PC device today (PcSink), a phone
+    line later. Driven by the player thread only, one render at a time.
+
+    open(rate)  ready to take int16 mono PCM at this rate; called before
+                every render, so it must be cheap when nothing changed
+    write(pcm)  blocking and paced in real time, like a device write: the
+                barge-in checks around it rely on it returning per block
+    cut()       barge-in: end what is playing cleanly, keep the line open
+    drop()      the self-heal path after an error: forget the line, the
+                next open() rebuilds it"""
+
+    def open(self, rate: int) -> None: ...
+    def write(self, pcm: np.ndarray) -> None: ...
+    def cut(self) -> None: ...
+    def drop(self) -> None: ...
+
+
+class PcSink:
+    """The PC output device, through ONE long-lived sounddevice stream
+    (audio law #1). Moved out of Mouth unchanged; sd.OutputStream is still
+    looked up through the module name, so a test's fake replaces it."""
+
+    def __init__(self):
+        # The one persistent output stream (audio law #1).
+        # Player-thread-only — never touch from other threads.
+        self._out: sd.OutputStream | None = None
+        self._out_rate: int | None = None
+
+    def open(self, rate: int) -> None:
+        self._get_out(rate)
+
+    def write(self, pcm: np.ndarray) -> None:
+        self._out.write(pcm)
+
+    def cut(self) -> None:
+        self._cut()
+
+    def drop(self) -> None:
+        self._drop_out()
+
+    def _get_out(self, rate: int) -> sd.OutputStream:
+        """The long-lived stream (audio law #1). Reopened only when the
+        sample rate changes (ElevenLabs 44.1k <-> Kokoro 24k fallback:
+        rare, costs at most one blip on the switch)."""
+        if self._out is not None and self._out_rate == rate:
+            # Guarded, because the stream can die UNDER us: the ears
+            # rebuild the whole audio system to recover from a device
+            # change (see ears._reopen_after_device_change), and that
+            # closes every open stream including this one. Touching a
+            # dead stream raises rather than returning False, so the
+            # check has to be the try, not an `if`. Falling through
+            # rebuilds it, which is what the rest of this method does.
+            try:
+                if not self._out.active:
+                    self._out.start()
+                return self._out
+            except Exception:
+                log("[mouth] the output stream went away, reopening")
+        self._drop_out()
+        self._out = sd.OutputStream(samplerate=rate, channels=1, dtype="int16")
+        self._out_rate = rate
+        self._out.start()
+        return self._out
+
+    def _cut(self):
+        """Barge-in cut: stop feeding audio and pad the line with a beat
+        of silence — the stream itself NEVER stops (an abort+restart here
+        re-triggers the onset blip on latch-happy audio setups). Cost:
+        the device buffer (~0.1s) plays out after the kill order — half a
+        syllable of tail."""
+        try:
+            zeros = np.zeros(2205, dtype=np.int16)
+            for _ in range(3):
+                self._out.write(zeros)
+        except Exception:
+            self._drop_out()
+
+    def _drop_out(self):
+        """Close and forget the stream — the next sentence reopens
+        fresh. The self-heal path for device errors (interface
+        unplugged, audio mixer restarted)."""
+        if self._out is not None:
+            try:
+                self._out.close(ignore_errors=True)
+            except Exception:
+                pass
+        self._out = None
+        self._out_rate = None
+
+
 class Mouth:
     def __init__(self):
         from backtalk.ducking import Ducker
@@ -418,10 +510,11 @@ class Mouth:
         # yield_floor() walks to find the chunks that have not started.
         self._order: list[_Render] = []
         self._lock = threading.Lock()
-        # The one persistent output stream (audio law #1).
-        # Player-thread-only — never touch from other threads.
-        self._out: sd.OutputStream | None = None
-        self._out_rate: int | None = None
+        # Where playback goes (PcSink: the one persistent output stream,
+        # audio law #1). Player-thread-only — set_sink() parks a new one
+        # in _next_sink and the player swaps it in between renders.
+        self._sink: Sink = PcSink()
+        self._next_sink: Sink | None = None
         self.ducker = Ducker()  # public: PTT ducks for the USER's voice too
         self._synth = threading.Thread(target=self._render_loop, daemon=True)
         self._synth.start()
@@ -439,6 +532,25 @@ class Mouth:
         instead of handing a whole reply over at once."""
         with self._lock:
             return max(0, self._pending)
+
+    @property
+    def sink(self) -> Sink:
+        """The sink playback goes to: the one waiting to be swapped in, if
+        set_sink() has been called and the player has not reached a render
+        boundary yet, else the one in use."""
+        with self._lock:
+            return self._next_sink or self._sink
+
+    def set_sink(self, sink: Sink) -> None:
+        """Send playback somewhere else (the PC device, a phone line).
+
+        Thread-safe. A shut_up() first, so nothing half-played crosses
+        sinks: the render that was playing is cut on the OLD sink, and the
+        player swaps the new one in before the next render, never in the
+        middle of one. The old sink is not dropped: the PC stream stays
+        open for the life of the process (audio law #1) and is reused when
+        playback comes back to it; a phone sink is closed by its call."""
+        self._shut_up(next_sink=sink)
 
     def say(self, text: str):
         """Queue text (split to sentences) for speech."""
@@ -526,7 +638,15 @@ class Mouth:
         or rendering. Bump the generation FIRST, then raise stop: the
         player clears stop and then checks the generation, and that
         order pair is what leaves no window for a dead chunk to play."""
+        self._shut_up()
+
+    def _shut_up(self, next_sink: "Sink | None" = None):
+        """shut_up(), optionally parking a new sink in the SAME locked
+        step as the generation bump, so no render of the new generation
+        can start on the old sink in between (set_sink)."""
         with self._lock:
+            if next_sink is not None:
+                self._next_sink = next_sink
             self._gen += 1
             self._pending = 0
             for r in self._order:
@@ -589,6 +709,9 @@ class Mouth:
             r = self._ready.get()
             self._stop.clear()
             with self._lock:
+                if self._next_sink is not None:
+                    # between renders: the only place the sink changes
+                    self._sink, self._next_sink = self._next_sink, None
                 if r.gen != self._gen or r.dropped:
                     # stale, or pulled back by yield_floor(): its _pending
                     # was already settled by whoever dropped it
@@ -620,55 +743,6 @@ class Mouth:
                     self.ducker.speech_end()
                     signals.set_state("idle")
 
-    def _get_out(self, rate: int) -> sd.OutputStream:
-        """The long-lived stream (audio law #1). Reopened only when the
-        sample rate changes (ElevenLabs 44.1k <-> Kokoro 24k fallback:
-        rare, costs at most one blip on the switch)."""
-        if self._out is not None and self._out_rate == rate:
-            # Guarded, because the stream can die UNDER us: the ears
-            # rebuild the whole audio system to recover from a device
-            # change (see ears._reopen_after_device_change), and that
-            # closes every open stream including this one. Touching a
-            # dead stream raises rather than returning False, so the
-            # check has to be the try, not an `if`. Falling through
-            # rebuilds it, which is what the rest of this method does.
-            try:
-                if not self._out.active:
-                    self._out.start()
-                return self._out
-            except Exception:
-                log("[mouth] the output stream went away, reopening")
-        self._drop_out()
-        self._out = sd.OutputStream(samplerate=rate, channels=1, dtype="int16")
-        self._out_rate = rate
-        self._out.start()
-        return self._out
-
-    def _cut(self):
-        """Barge-in cut: stop feeding audio and pad the line with a beat
-        of silence — the stream itself NEVER stops (an abort+restart here
-        re-triggers the onset blip on latch-happy audio setups). Cost:
-        the device buffer (~0.1s) plays out after the kill order — half a
-        syllable of tail."""
-        try:
-            zeros = np.zeros(2205, dtype=np.int16)
-            for _ in range(3):
-                self._out.write(zeros)
-        except Exception:
-            self._drop_out()
-
-    def _drop_out(self):
-        """Close and forget the stream — the next sentence reopens
-        fresh. The self-heal path for device errors (interface
-        unplugged, audio mixer restarted)."""
-        if self._out is not None:
-            try:
-                self._out.close(ignore_errors=True)
-            except Exception:
-                pass
-        self._out = None
-        self._out_rate = None
-
     def _play_render(self, r: _Render, block: int = 2205,
                      prebuffer_s: float = 0.75):
         """Play one render as it fills, with the head-start buffer (audio
@@ -691,7 +765,7 @@ class Mouth:
         if not head:
             return
         try:
-            out = self._get_out(r.rate)
+            self._sink.open(r.rate)
             # AUDIO STARTS HERE: the head buffer is full and the first write
             # is next. Publishing now is what puts a screen cue on the spoken
             # word rather than seconds ahead of it. THEIRS, kept whole - only
@@ -706,7 +780,7 @@ class Mouth:
                 for i in range(0, len(pcm), block):
                     if self._stop.is_set():
                         return False
-                    out.write(pcm[i:i + block])
+                    self._sink.write(pcm[i:i + block])
                     # Re-check after the blocking write: a barge-in
                     # landing mid-block must not let feed_waveform
                     # re-assert "speaking" over a fresh "listening".
@@ -716,17 +790,17 @@ class Mouth:
                 return True
             for pcm in head:
                 if not _write(pcm):
-                    self._cut()
+                    self._sink.cut()
                     return
             while not finished:
                 pcm = r.pcm.get()
                 if pcm is _DONE:
                     break
                 if not _write(pcm):
-                    self._cut()
+                    self._sink.cut()
                     return
         except Exception:
-            self._drop_out()
+            self._sink.drop()
             raise
 
 
