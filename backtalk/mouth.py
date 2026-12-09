@@ -55,7 +55,8 @@ import shutil
 import sys
 import tempfile
 import threading
-from typing import Protocol
+import time
+from typing import Callable, Protocol
 
 import numpy as np
 import sounddevice as sd
@@ -492,6 +493,192 @@ class PcSink:
         self._out_rate = None
 
 
+PHONE_RATE = 16000
+PHONE_FRAME = 320                 # 20 ms downlink frames (wire format)
+_LP_TAPS = 64
+_LP_CUTOFF = 7600.0
+
+
+def _lowpass(fs: float) -> np.ndarray:
+    """64-tap windowed-sinc (Hann) low-pass at 7.6 kHz for a signal at
+    `fs`, unity gain at DC."""
+    n = np.arange(_LP_TAPS) - (_LP_TAPS - 1) / 2
+    h = np.sinc(2 * _LP_CUTOFF / fs * n) * np.hanning(_LP_TAPS)
+    return h / h.sum()
+
+
+class _Resampler:
+    """24 kHz or 44.1 kHz int16 -> 16 kHz float, numpy only, state carried
+    across blocks so a sentence split into blocks resamples as one signal.
+
+    24k: upsample x2 (zero-stuff), low-pass at 7.6 kHz, decimate x3.
+    44.1k: low-pass at 7.6 kHz, then linear interpolation (np.interp)."""
+
+    def __init__(self, rate: int):
+        if rate not in (KOKORO_RATE, EL_RATE):
+            raise ValueError(f"phone sink cannot resample {rate} Hz")
+        self.rate = rate
+        if rate == KOKORO_RATE:
+            self._h = _lowpass(2 * rate) * 2      # x2 restores zero-stuff gain
+        else:
+            self._h = _lowpass(rate)
+        self._hist = np.zeros(_LP_TAPS - 1)       # filter input history
+        self._phase = 0                           # 24k: next pick in block
+        self._n_in = 0                            # 44.1k: filtered so far
+        self._n_out = 0                           # 44.1k: emitted so far
+        self._prev = 0.0                          # 44.1k: last filtered
+
+    def _filter(self, x: np.ndarray) -> np.ndarray:
+        buf = np.concatenate((self._hist, x))
+        self._hist = buf[-(_LP_TAPS - 1):]
+        return np.convolve(buf, self._h, mode="valid")
+
+    def process(self, pcm: np.ndarray) -> np.ndarray:
+        x = np.asarray(pcm, dtype=np.float64)
+        if not x.size:
+            return np.zeros(0)
+        if self.rate == KOKORO_RATE:
+            up = np.zeros(2 * x.size)
+            up[::2] = x
+            y = self._filter(up)
+            out = y[self._phase::3]
+            self._phase = (self._phase - y.size) % 3
+            return out
+        y = self._filter(x)
+        step = self.rate / PHONE_RATE
+        # absolute input index of y[0] is _n_in; _prev sits at _n_in - 1
+        last = self._n_in + y.size - 1
+        k_end = int(np.floor(last / step))
+        out = np.zeros(0)
+        if k_end >= self._n_out:
+            pos = np.arange(self._n_out, k_end + 1) * step
+            idx = np.arange(self._n_in - 1, last + 1)
+            out = np.interp(pos, idx, np.concatenate(([self._prev], y)))
+            self._n_out = k_end + 1
+        self._prev = float(y[-1])
+        self._n_in += y.size
+        return out
+
+
+class PhoneSink:
+    """The mouth's audio down the phone line: resampled to 16 kHz, cut
+    into 20 ms frames (320 samples), each sent with an increasing `seq`.
+
+    PACED IN REAL TIME, never more than `lead_s` of audio ahead of the
+    wall clock. The floor, Mouth.outstanding and reply_done all assume a
+    write takes as long as its audio, as the PC device does; a sink that
+    returned at network speed would make a 10 s reply look finished in
+    50 ms. The lead is the phone's jitter cushion, and also the most a
+    barge-in can leave queued at the far end, which is why cut() tells
+    the phone to drop its queue ({"flush": true}).
+
+    The pace runs from the first frame after a cut (or the first ever)
+    and carries across sentences, so the lead never stacks up between
+    them. A stall (synth slower than real time, the gap between replies)
+    re-anchors it: the line is never handed a burst to "catch up".
+
+    The line can end under us (hang-up, socket loss), and after
+    Mouth.set_sink() swaps back to the PC this sink can still get a write
+    and a cut for a moment. Neither ever raises: a refused or failing
+    send is logged once per sink and the audio is dropped, still paced,
+    so the mouth's timing does not lurch on the way out."""
+
+    def __init__(self, send_audio: Callable[[int, np.ndarray], None],
+                 send_json: Callable[[dict], None],
+                 clock=time.monotonic, sleep=time.sleep, lead_s=0.2):
+        self._send_audio = send_audio
+        self._send_json = send_json
+        self._clock = clock
+        self._sleep = sleep
+        self._lead = float(lead_s)
+        self._rs: _Resampler | None = None
+        self._carry = np.zeros(0, dtype=np.int16)    # < one frame, 16 kHz
+        self._seq = 0                                # per call, wraps 2^32
+        self._t0: float | None = None                # pace origin
+        self._sent = 0.0                             # audio s since _t0
+        self._line_down = False
+
+    # -- Sink ---------------------------------------------------------
+
+    def open(self, rate: int) -> None:
+        """Ready for `rate` (24000 Kokoro, 44100 ElevenLabs); a fresh
+        resampler every render. ValueError for any other rate."""
+        self._rs = _Resampler(rate)
+
+    def write(self, pcm: np.ndarray) -> None:
+        if self._rs is None:
+            return
+        y = self._rs.process(pcm)
+        y = np.clip(np.rint(y), -32768, 32767).astype(np.int16)
+        buf = np.concatenate((self._carry, y)) if self._carry.size else y
+        n = (buf.size // PHONE_FRAME) * PHONE_FRAME
+        self._carry = buf[n:].copy()
+        for i in range(0, n, PHONE_FRAME):
+            self._pace()
+            self._send(buf[i:i + PHONE_FRAME])
+
+    def cut(self) -> None:
+        """Barge-in: the phone drops its queued audio, the pace and any
+        half frame are forgotten, the line stays open."""
+        self._flush()
+
+    def drop(self) -> None:
+        """Self-heal: as cut(), and forget the rate (next open rebuilds)."""
+        self._flush()
+        self._rs = None
+
+    # -- inside -------------------------------------------------------
+
+    def ahead(self) -> float:
+        """Seconds of audio sent beyond the wall clock since the pace
+        began; 0 when no pace is running."""
+        if self._t0 is None:
+            return 0.0
+        return max(0.0, self._sent - (self._clock() - self._t0))
+
+    def _pace(self):
+        frame_s = PHONE_FRAME / PHONE_RATE
+        now = self._clock()
+        if self._t0 is None:
+            self._t0 = now                       # fresh pace
+        elif now - self._t0 > self._sent:
+            self._t0 = now - self._sent          # a stall: no catch-up burst
+        over = self._sent + frame_s - (now - self._t0) - self._lead
+        if over > 0:
+            self._sleep(over)
+
+    def _send(self, frame: np.ndarray):
+        ok = False
+        try:
+            ok = self._send_audio(self._seq, frame) is not False
+        except Exception as e:
+            self._down(e)
+        else:
+            if not ok:
+                self._down(None)
+        self._seq = (self._seq + 1) & 0xFFFFFFFF
+        self._sent += PHONE_FRAME / PHONE_RATE
+
+    def _flush(self):
+        self._t0 = None
+        self._sent = 0.0
+        self._carry = np.zeros(0, dtype=np.int16)
+        if self._rs is not None:
+            self._rs = _Resampler(self._rs.rate)
+        try:
+            if self._send_json({"flush": True}) is False:
+                self._down(None)
+        except Exception as e:
+            self._down(e)
+
+    def _down(self, err):
+        if not self._line_down:
+            self._line_down = True
+            why = f" ({str(err)[:60]})" if err is not None else ""
+            log(f"[mouth] phone line is not taking audio{why}; "
+                f"dropping the downlink quietly")
+
+
 class Mouth:
     def __init__(self):
         from backtalk.ducking import Ducker
@@ -539,7 +726,8 @@ class Mouth:
         set_sink() has been called and the player has not reached a render
         boundary yet, else the one in use."""
         with self._lock:
-            return self._next_sink or self._sink
+            return (self._next_sink if self._next_sink is not None
+                    else self._sink)
 
     def set_sink(self, sink: Sink) -> None:
         """Send playback somewhere else (the PC device, a phone line).
@@ -549,7 +737,13 @@ class Mouth:
         player swaps the new one in before the next render, never in the
         middle of one. The old sink is not dropped: the PC stream stays
         open for the life of the process (audio law #1) and is reused when
-        playback comes back to it; a phone sink is closed by its call."""
+        playback comes back to it; a phone sink is closed by its call.
+
+        The OLD sink can still get a write() and a cut() for a moment
+        after this returns (up to ~0.4 s: the block in flight, then the
+        cut), because the player only notices the stop between blocks. A
+        sink must take that quietly even if its line has already ended
+        (PhoneSink does)."""
         self._shut_up(next_sink=sink)
 
     def say(self, text: str):
