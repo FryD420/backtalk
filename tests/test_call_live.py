@@ -118,11 +118,21 @@ TEXTS = {
     110: "enroll me please",         # Joe, inside the enrollment window
     201: "hello",                    # a stranger
     202: "stop",                     # a stranger
+    204: "desk answer one",          # the desk reply's own sound, echoed
 }
 
 
+TRANSCRIBING = {"n": 0}
+
+
 def fake_transcribe(pcm):
-    return TEXTS.get(int(pcm[0]), "")
+    # slow, like whisper: the floor sampler sees the "hearing" window
+    TRANSCRIBING["n"] += 1
+    try:
+        time.sleep(0.15)
+        return TEXTS.get(int(pcm[0]), "")
+    finally:
+        TRANSCRIBING["n"] -= 1
 
 
 class FakeEmbedder:
@@ -397,6 +407,19 @@ async def scenario():
     await until(lambda: p.got and main.CURRENT_CALL["call"] is not None)
     await asyncio.sleep(0.05)
     R["call_rec"] = read_json(signals._CALL_FILE) or {}
+    # sample "does the floor think the person has it?" all through the
+    # call, beside "is the phone hearing something?" and the sink
+    SAMPLES = []
+    floor0 = main.CURRENT_CALL["call"].floor
+
+    async def sampler():
+        while True:
+            hearing = (TRANSCRIBING["n"] > 0
+                       or any(e.in_utterance for e in FakeEars.instances))
+            SAMPLES.append((isinstance(m.sink, PcSink), hearing,
+                            bool(floor0._user_active())))
+            await asyncio.sleep(0.005)
+    samp = asyncio.create_task(sampler())
     R["got0"] = p.got[0] if p.got else None
     R["sink_on_start"] = m.sink
     phone_sink = m.sink
@@ -482,6 +505,11 @@ async def scenario():
     n_log = len(m.log)
     p.say(202)
     await asyncio.sleep(0.4)
+    # the desk reply's own sound reaches the phone mic (kid mode on): an
+    # unverified voice, so at most a guest answer that waits; the newer
+    # "hello" below replaces it, so it is never even asked
+    p.say(204)
+    await asyncio.sleep(0.4)
     p.say(201)
     await asyncio.sleep(0.4)
     main.CALL_SAY["fn"]("The boss said yes.")
@@ -500,6 +528,9 @@ async def scenario():
     R["busy_after"] = dict(log=[(t, type(s_).__name__)
                                 for t, s_ in m.log[n_log:]],
                            asked=guest_asked()[asked_n:])
+
+    samp.cancel()
+    R["samples"] = list(SAMPLES)
 
     # 5. verified quit ends the CALL, never the voice line
     p.say(102)
@@ -656,6 +687,18 @@ check("18. a guest 'stop' and a guest utterance during a desk reply cut "
       B["desk_q"] and B["queue"] == B["desk_q"] and B["cut"] == []
       and B["pc"]
       and not any("Desk answer" in u["text"] for u in B["unspoken"]))
+_S = R["samples"]
+_pc_hear = [ua for pc, hear, ua in _S if pc and hear]
+_ph_hear = [ua for pc, hear, ua in _S if not pc and hear]
+check("18a. while a desk reply plays on the PC, the phone hearing "
+      "something (the caller, noise, the reply's own echo) never pauses it",
+      len(_pc_hear) > 5 and not any(_pc_hear))
+check("18b. on the call's own playback, phone hearing still holds the "
+      "floor (news and the call's reply wait)",
+      any(_ph_hear))
+check("18c. the desk reply's echo on the phone never starts a guest "
+      "reply while the desk reply plays, and is never asked at all",
+      B["asked"] == [] and "desk answer one" not in guest_asked())
 check("19. the guest's answer and a CALL_SAY line wait while the desk "
       "reply plays (the guest is not even asked yet)",
       B["asked"] == [] and "The boss said yes." not in B["queue"])

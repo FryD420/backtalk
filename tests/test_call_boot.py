@@ -324,6 +324,72 @@ check("5. PhoneLine.stop() ends the call and stops listening",
       refused and wait(lambda: b.got[-1:] == [{"call": "ended",
                                                 "reason": "shutdown"}]))
 
+
+
+# ---- caller lines waiting at hang-up are filed, never lost --------------
+class _Floor:
+    def active(self):
+        return True                     # a desk reply is playing
+
+
+class _Line:
+    def __init__(self, *a, **k):
+        pass
+
+    def start(self):
+        return None
+
+    def close_current(self, reason):
+        pass
+
+
+class _Call:
+    live = True
+    ended_reason = None
+
+    async def end(self, reason):
+        self.live = False
+        self.ended_reason = reason
+
+
+def unspoken_lines():
+    try:
+        with open(signals._UNSPOKEN_FILE, encoding="utf-8") as f:
+            return [json.loads(x) for x in f if x.strip()]
+    except FileNotFoundError:
+        return []
+
+
+async def pending_case():
+    pc = call_mod.PhoneCalls(0, mouth=Mouth(), floor=_Floor(), turns=None,
+                             make_handle=None, verifier=None,
+                             enrollment=None, requests=None,
+                             line_factory=_Line)
+    pc.loop = asyncio.get_running_loop()
+    c = _Call()
+    pc.call, pc.phone_sink = c, object()
+    n0 = len(unspoken_lines())
+    for i in range(call_mod.PENDING_MAX + 3):
+        pc._say(f"Line {i}.")
+    await asyncio.sleep(0.15)          # the flusher waits: desk busy
+    waiting = list(pc._pending)
+    await pc._finish(c, "hangup")
+    await asyncio.sleep(0.1)
+    return waiting, unspoken_lines()[n0:], pc._pending
+
+waiting, filed, left = asyncio.run(pending_case())
+sup = [u for u in filed if u["reason"] == "superseded"]
+drop = [u for u in filed if u["reason"] == "call_dropped"]
+check("6. at most PENDING_MAX caller lines wait; the oldest overflow is "
+      "filed as superseded",
+      len(waiting) == call_mod.PENDING_MAX
+      and [u["text"] for u in sup] == ["Line 0.", "Line 1.", "Line 2."])
+check("7. caller lines still waiting at hang-up go to .voice_unspoken as "
+      "call_dropped, nothing left behind",
+      len(drop) == 1 and drop[0]["text"].startswith("Line 3.")
+      and drop[0]["text"].endswith(f"Line {call_mod.PENDING_MAX + 2}.")
+      and left == [])
+
 print()
 print("FAILED: " + ", ".join(failures) if failures else "ALL PASS",
       flush=True)

@@ -303,6 +303,7 @@ class Call:
 
 _ENROLL = object()     # a listen result that an enrollment window took
 PHONE_STATES = ("idle", "listening", "thinking", "speaking")
+PENDING_MAX = 20       # caller lines that may wait for a desk reply
 
 
 class PhoneCalls:
@@ -356,9 +357,20 @@ class PhoneCalls:
     caller, the guest's answer, an enrollment line, a CALL_SAY line,
     WAITS while a desk reply is thinking or playing on the PC (wait_air,
     a pending list for lines) and then plays on the phone: never cut,
-    never lost. A guest "stop" mutes only the call's own playback. The
-    phone's ears are gated (no barge-in) only while the mouth speaks ON
-    THE PHONE: a reply on the PC speakers is not the phone mic's echo.
+    never lost (a line still waiting at hang-up goes to .voice_unspoken
+    as call_dropped; past PENDING_MAX waiting lines the oldest goes
+    there as superseded). A guest "stop" mutes only the call's own
+    playback. The phone's ears are gated (no barge-in) only while the
+    mouth speaks ON THE PHONE: a reply on the PC speakers is not the
+    phone mic's echo, so the phone is still heard during a desk reply.
+    But hearing on the phone pauses only the CALL's own playback
+    (hearing_now, OR'd into Floor user_active, is False while the mouth
+    is on the PC): a desk reply keeps playing while the phone catches
+    and transcribes something, so road noise, kids, or the desk reply's
+    own sound reaching the phone mic can never stall it. What the phone
+    caught is still verified and routed; only verified Joe takes the
+    floor from the desk (a guest answer to an echo just waits, and a
+    newer guest utterance replaces it).
     The PC sink is the Mouth's own PcSink, kept and reused (audio law
     #1: one long-lived output stream), never a fresh one.
 
@@ -449,6 +461,12 @@ class PhoneCalls:
         return self.call is not None
 
     def hearing_now(self) -> bool:
+        """The phone is catching or transcribing an utterance AND the
+        mouth is on the call's sink: only then does it hold the floor
+        (Floor user_active). During a desk reply on the PC it is False,
+        so the desk reply never stalls on what the phone hears."""
+        if self.phone_sink is None or self.mouth.sink is not self.phone_sink:
+            return False
         ears = self.ears
         return bool(self.hearing
                     or (ears is not None and ears.in_utterance))
@@ -571,9 +589,10 @@ class PhoneCalls:
         self.phone_sink = None
         self._send_json = self._send_audio = None
         if self._pending:
-            log(f"[call] {len(self._pending)} line(s) for the caller "
-                f"never said: the call ended")
-            self._pending = []
+            lines, self._pending = self._pending, []
+            log(f"[call] {len(lines)} line(s) for the caller never said: "
+                f"the call ended")
+            signals.unspoken("fg", "call_dropped", " ".join(lines))
         if main.CURRENT_CALL["call"] is call:
             main.CURRENT_CALL["call"] = None
         if main.CALL_SAY["fn"] == self.say_soon:
@@ -663,6 +682,11 @@ class PhoneCalls:
         if self.call is None or not self.call.live or not text:
             return
         self._pending.append(text)
+        if len(self._pending) > PENDING_MAX:
+            # a desk reply that runs and runs: keep the newest lines,
+            # file the oldest, never grow without bound
+            old = self._pending.pop(0)
+            signals.unspoken("fg", "superseded", old)
         if self._flusher is None or self._flusher.done():
             self._flusher = asyncio.get_running_loop().create_task(
                 self._flush_pending())
