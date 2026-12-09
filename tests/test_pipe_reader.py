@@ -150,7 +150,11 @@ def t_source_check():
                     name = child.name
                 if isinstance(child, ast.Attribute) and child.attr in (
                         "receive_messages", "receive_response"):
-                    if fn != "_read_pipe":
+                    # The guest brain (guest.py) is its own client with
+                    # no background turns; it reads one turn at a time
+                    # under a lock, in _read_turn only (spec 6.6).
+                    if fn != "_read_pipe" and not (
+                            py.name == "guest.py" and fn == "_read_turn"):
                         offenders.append(f"{py.name}:{child.lineno} in {fn}")
                 walk(child, name)
         walk(tree, None)
