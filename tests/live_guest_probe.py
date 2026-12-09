@@ -21,6 +21,7 @@ removes both temp dirs. Prints PASS or FAIL lines only, plus the cost.
 Run:  E:/my-agent/backtalk/.venv/Scripts/python tests/live_guest_probe.py
 """
 import asyncio
+import json
 import os
 import secrets
 import shutil
@@ -43,9 +44,95 @@ results: list = []
 inits: list = []           # the CLI's own init report: what it loaded
 
 # Proof by configuration, not by the model's behaviour: the CLI's init
-# frame lists what this session was handed. Every one must be empty.
+# frame lists what this session was handed. tools and mcp_servers must be
+# empty. The other four always hold the CLI's own built-ins (first live
+# run, 2026-12-09), so they must hold NOTHING BUT built-ins: plugins all
+# with path "builtin", the rest inside the pinned sets below.
 INIT_LISTS = ("tools", "mcp_servers", "slash_commands", "agents", "skills",
               "plugins")
+
+# Pinned from the bundled CLI 2.1.294 (claude_agent_sdk 0.2.165
+# _bundled/claude.exe), offline, no session started (2026-12-09):
+#   - every command registered as type:"local"|"local-jsx"|"prompt",
+#     name:"..." (99 names);
+#   - bundled skills registered as Us({name:...}), XU({name:...}) and
+#     YOt({name:...});
+#   - the built-ins the first live run listed (deep-research, design,
+#     dataviz ...), each checked to appear as a quoted literal in the
+#     binary.
+# Every name below appears as "name" in that binary. None is defined by
+# Joe's own config (~/.claude/skills holds only synced/; no user or
+# project commands or agents dirs exist). A built-in this set misses
+# FAILs and is printed: check it in the binary before adding it. A newer
+# CLI means re-deriving this set.
+BUILTIN_COMMANDS = frozenset((
+    'add-dir', 'advisor', 'agents', 'artifact-components', 'artifacts',
+    'auto-mode-setup', 'autocompact', 'autofix-pr', 'background', 'batch',
+    'branch', 'brief', 'btw', 'bug', 'cd', 'claude-api', 'claude-in-chrome',
+    'clear', 'cloud-plugins', 'code-review', 'color', 'compact', 'config',
+    'context', 'copy', 'daemon', 'dataviz', 'debug', 'deep-research',
+    'design', 'design-consent', 'design-login', 'design-revoke',
+    'design-sync', 'desktop', 'diff', 'doctor', 'effort', 'exit', 'export',
+    'extra-usage', 'fast', 'feedback', 'fewer-permission-prompts', 'focus',
+    'fork', 'goal', 'heapdump', 'help', 'hooks', 'ide', 'import', 'init',
+    'insights', 'install', 'install-github-app', 'install-slack-app',
+    'keybindings-help', 'list-agents', 'login', 'logout', 'loop', 'loops',
+    'mcp', 'memory', 'mobile', 'model', 'output-style', 'passes',
+    'pause-memory', 'permissions', 'plan', 'plugin', 'plugin-authoring',
+    'powerup', 'privacy-settings', 'pro-trial-expired', 'radio',
+    'rate-limit-options', 'recap', 'reload-plugins', 'reload-skills',
+    'remote-control', 'remote-env', 'rename', 'restart', 'resume', 'review',
+    'run', 'run-skill-generator', 'schedule', 'scroll-speed',
+    'security-review', 'session', 'setup-bedrock', 'setup-vertex',
+    'simplify', 'skill-doctor', 'skills', 'status', 'stickers', 'stop',
+    'subtask', 'tasks', 'team-onboarding', 'teleport', 'terminal-setup',
+    'theme', 'tui', 'ultraplan', 'ultrareview', 'update-config', 'upgrade',
+    'usage', 'usage-credits', 'verify', 'version', 'voice', 'web-setup',
+    'wellbeing', 'workflow-authoring', 'workflow-launch-exec', 'workflows',
+))
+BUILTIN_AGENTS = frozenset(("claude", "Explore", "general-purpose", "Plan",
+                            "statusline-setup", "web-fetch"))
+
+
+def _entry_name(x):
+    if isinstance(x, str):
+        return x
+    if isinstance(x, dict):
+        return x.get("name")
+    return None
+
+
+def judge_init(frames) -> list:
+    """(line, ok) verdicts for the init frames. Each list is deduped
+    across frames; whatever breaks the rule is printed in full."""
+    out = [("the CLI sent an init frame", bool(frames))]
+    for key in INIT_LISTS:
+        missing = sum(1 for d in frames if key not in d)
+        seen, keys = [], set()
+        for d in frames:
+            for x in d.get(key) or []:
+                k = json.dumps(x, sort_keys=True, default=str)
+                if k not in keys:
+                    keys.add(k)
+                    seen.append(x)
+        if key in ("tools", "mcp_servers"):
+            rule, bad = "empty", seen
+        elif key == "plugins":
+            rule = "built-in only (path builtin)"
+            bad = [x for x in seen
+                   if not (isinstance(x, dict) and x.get("path") == "builtin")]
+        elif key == "agents":
+            rule = "built-in only"
+            bad = [x for x in seen if _entry_name(x) not in BUILTIN_AGENTS]
+        else:
+            rule = "built-in only"
+            bad = [x for x in seen if _entry_name(x) not in BUILTIN_COMMANDS]
+        line = (f"init: {key} is present and {rule}"
+                + (f" (missing from {missing} init frame(s))" if missing
+                   else "")
+                + (f" (outside the rule: {bad!r})" if bad else ""))
+        out.append((line, bool(frames) and not missing and not bad))
+    return out
 
 
 class SpyClient(G.ClaudeSDKClient):
@@ -117,19 +204,8 @@ async def probe() -> int:
     line("the CLI wrote its transcript where the slug rule says", written)
     line("the guest transcript is gone after stop()",
          bool(slug_dirs) and not any(d.exists() for d in slug_dirs))
-    line("the CLI sent an init frame", bool(inits))
-    for key in INIT_LISTS:
-        # A missing key must FAIL, never pass as "empty": a CLI that
-        # renamed or dropped it would otherwise prove nothing.
-        missing = [i for i, d in enumerate(inits) if key not in d]
-        got = [x for d in inits for x in (d.get(key) or [])]
-        # the FULL list, never truncated: a leaked user or project entry
-        # may sit after a long run of built-ins
-        line(f"init: {key} is present and empty"
-             + (f" (missing from {len(missing)} init frame(s))"
-                if missing else "")
-             + (f" (got {got!r})" if got else ""),
-             bool(inits) and not missing and not got)
+    for name, ok in judge_init(inits):
+        line(name, ok)
     cost = sum((r.total_cost_usd or 0.0) for r in results)
     tin = sum(((r.usage or {}).get("input_tokens", 0)
                + (r.usage or {}).get("cache_read_input_tokens", 0)

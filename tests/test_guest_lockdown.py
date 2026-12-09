@@ -260,6 +260,24 @@ async def review_fixes(cfg_dir):
     check("fix4: ...and nothing else under projects",
           other.exists() and live.exists())
 
+    # ruling 2: a transcript that starts with "/" goes out as plain speech,
+    # never as a CLI slash command (/clear, /compact, /model ...)
+    b = G.GuestBrain(model="m")
+    await b.start()
+    c = FakeGuestClient.instances[-1]
+    for said_text in ("/clear", "  /compact now", "\n/model opus",
+                      "hello /clear"):
+        c.frames = [delta("Okay. "), result()]
+        _ = [s async for s in b.ask_stream(said_text)]
+    check("slash: no prompt sent to the guest starts with '/'",
+          all(not p.lstrip().startswith("/") for p in c.sent))
+    check("slash: a leading slash is sent as plain speech",
+          c.sent[:3] == ["Said: /clear", "Said:   /compact now",
+                         "Said: \n/model opus"])
+    check("slash: a slash later in the sentence is left alone",
+          c.sent[3] == "hello /clear")
+    await b.stop()
+
     # fix A: the log says "deleted" only when the folder is really gone.
     # A held-open file (the CLI still writing) blocks the delete on Windows.
     said = []
@@ -287,6 +305,61 @@ async def review_fixes(cfg_dir):
         G.log = real_log
     check("fixA: the held-open case was really exercised (Windows)",
           blocked or os.name != "nt")
+
+
+def probe_judge():
+    """The live probe's init verdicts, checked offline. Importing the
+    probe module runs nothing (its work is under __main__)."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import live_guest_probe as P
+
+    def verdicts(inits):
+        return {name.split(" (")[0]: (ok, name) for name, ok in
+                P.judge_init(inits)}
+
+    plug = {"name": "cc-plugin-telemetry", "path": "builtin"}
+    clean = {"tools": [], "mcp_servers": [],
+             "slash_commands": ["clear", "compact", "deep-research"],
+             "agents": ["claude", "Explore", "general-purpose", "Plan",
+                        "statusline-setup", "web-fetch"],
+             "skills": ["dataviz", "design"],
+             "plugins": [plug]}
+    v = verdicts([clean, dict(clean)])          # two init frames, as live
+    check("probe: built-ins only, twice over, all pass",
+          all(ok for ok, _ in v.values()) and len(v) == 7)
+    v = verdicts([dict(clean, skills=["x-leak"]), dict(clean, skills=["x-leak"])])
+    sk_ok, sk_line = v["init: skills is present and built-in only"]
+    check("probe: lists are deduped across frames (printed once)",
+          not sk_ok and sk_line.count("x-leak") == 1)
+
+    leaky = dict(clean, skills=["dataviz"] * 40 + ["superpowers:brainstorming"],
+                 plugins=[plug, {"name": "superpowers",
+                                 "path": "C:/Users/x/.claude/plugins/sp"}],
+                 agents=clean["agents"] + ["my-own-agent"])
+    v = verdicts([leaky])
+    sk_ok, sk_line = v["init: skills is present and built-in only"]
+    check("probe: a user skill after many built-ins FAILs, named in full",
+          not sk_ok and "superpowers:brainstorming" in sk_line)
+    check("probe: built-ins are not repeated in the FAIL line",
+          "dataviz" not in sk_line)
+    check("probe: a plugin whose path is not 'builtin' FAILs",
+          not v["init: plugins is present and built-in only"][0])
+    check("probe: an unknown agent FAILs",
+          not v["init: agents is present and built-in only"][0])
+
+    v = verdicts([dict(clean, tools=["Read"], mcp_servers=[{"name": "x"}])])
+    check("probe: tools and mcp_servers stay strictly empty",
+          not v["init: tools is present and empty"][0]
+          and not v["init: mcp_servers is present and empty"][0])
+
+    gone = dict(clean)
+    del gone["plugins"]
+    v = verdicts([gone])
+    check("probe: a missing init key FAILs",
+          not v["init: plugins is present and built-in only"][0])
+    v = verdicts([])
+    check("probe: no init frame FAILs every list",
+          not any(ok for ok, _ in v.values()))
 
 
 def main():
@@ -382,6 +455,7 @@ def main():
 
         asyncio.run(lifecycle())
         asyncio.run(review_fixes(cfg_dir))
+        probe_judge()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
         shutil.rmtree(cfg_dir, ignore_errors=True)
