@@ -498,3 +498,55 @@ class Enrollment:
         vp.save(self.verifier.path)
         log(f"[voiceid] car voiceprint saved samples={len(self._vecs)}")
         self._close()
+
+
+# Same-voice cut-off for the per-call labels: inside the verifier's unsure
+# band (reject 0.40 .. accept 0.70). To be tuned with the car test.
+LABEL_SAME_VOICE = 0.55
+
+
+class CallVoices:
+    """Anonymous labels for the other voices on ONE call. Joe's voiceprint
+    is the only stored one; every other voice is "Voice 1", "Voice 2", in
+    order of first speech, the same label again when that voice speaks
+    again. Held in memory only, for the length of the call: clear() at
+    hang-up drops it all, and the next call starts again at Voice 1. No
+    name, no profile, nothing on disk. Never asked about Joe."""
+
+    UNKNOWN = "Voice ?"
+
+    def __init__(self, same_voice: float = LABEL_SAME_VOICE):
+        self.same_voice = float(same_voice)
+        self._sums: list[np.ndarray] = []   # one running sum per voice
+        self._lock = threading.Lock()
+
+    @property
+    def count(self) -> int:
+        return len(self._sums)
+
+    def label(self, embedding) -> str:
+        """"Voice N" for this utterance's embedding, or "Voice ?" when
+        there is none. Never raises."""
+        if embedding is None:
+            return self.UNKNOWN
+        try:
+            v = _unit(embedding)
+        except Exception:
+            return self.UNKNOWN
+        with self._lock:
+            best, best_score = -1, -2.0
+            for i, s in enumerate(self._sums):
+                if s.shape != v.shape:
+                    continue
+                score = float(_unit(s) @ v)
+                if score > best_score:
+                    best, best_score = i, score
+            if best >= 0 and best_score >= self.same_voice:
+                self._sums[best] = self._sums[best] + v
+                return f"Voice {best + 1}"
+            self._sums.append(v.copy())
+            return f"Voice {len(self._sums)}"
+
+    def clear(self) -> None:
+        with self._lock:
+            self._sums = []

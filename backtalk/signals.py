@@ -382,11 +382,14 @@ def guest_request_cleared(req_id=None):
     _clear_guarded(_GUEST_REQUEST_FILE, req_id)
 
 
-def guest_feed(who, text):
-    """Append one line {ts, who, text} to the call's guest feed, trimmed
-    to the newest 200 lines. Never raises."""
+def guest_feed(who, text, voice=None):
+    """Append one line {ts, who, text} (plus "voice": "Voice N" when the
+    call gave the speaker an anonymous label) to the call's guest feed,
+    trimmed to the newest 200 lines. Never raises."""
     try:
         rec = {"ts": time.time(), "who": str(who), "text": str(text)}
+        if voice:
+            rec["voice"] = str(voice)
         with open(_GUEST_FEED_FILE, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec) + "\n")
         with open(_GUEST_FEED_FILE, encoding="utf-8") as f:

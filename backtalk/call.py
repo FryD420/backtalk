@@ -26,6 +26,11 @@ routed by callroute.route with the call's kid mode:
             raises one guest request card (requests.new) and tells the
             phone {"guest_request": true}. Only Joe's tap runs anything.
 
+Anonymous labels (Task 3.2b): verify may return (verdict, embedding);
+the embedding the verifier already computed feeds CallVoices.label(),
+only for voices that are not Joe's (the ignore log, the guest log line
+"[guest] Voice N: ..." and the guest feed). Memory only; end() clears it.
+
 Kid mode (Task 2.5) starts OFF on every call (a new Call per call),
 is switched only by set_kid_mode() from the kid_mode inbox control (a
 tap, never a voice), stays as set for the whole call (no timeout) and
@@ -45,6 +50,7 @@ import asyncio
 
 from backtalk import callroute, main, signals
 from backtalk.floor import Chunker
+from backtalk.voiceid import CallVoices
 from backtalk.vlog import log
 
 PASS_TAG = "pass_to_boss"
@@ -79,7 +85,7 @@ class _Tap:
 
 class Call:
     def __init__(self, device: str, mouth, floor, turns, handle,
-                 guest_factory, verify, requests, send=None, label=None):
+                 guest_factory, verify, requests, send=None):
         self.device = device
         self.mouth = mouth
         self.floor = floor
@@ -89,9 +95,10 @@ class Call:
         self.verify = verify
         self.requests = requests
         self._send = send             # callable(dict) to the phone, or None
-        # callable(u) -> "Voice N", the per-call anonymous label (the
-        # voice-ID task wires it); never called for Joe's verified voice
-        self._label = label
+        # the per-call anonymous labels ("Voice N"): in memory, one set
+        # per call, asked only about voices that are not Joe's, wiped
+        # in end()
+        self.voices = CallVoices()
         self.kid_mode = False         # every call starts with it off
         self._tap = None              # the guest reply's _Tap, if any
         self.live = True
@@ -111,11 +118,15 @@ class Call:
             return
         try:
             # the real verifier scores an embedding: keep it off the loop
-            verdict = await asyncio.to_thread(self.verify, u)
+            got = await asyncio.to_thread(self.verify, u)
+            # the verifier hands back (verdict, embedding): the embedding
+            # it already computed feeds the label, nothing is embedded
+            # twice. A bare verdict (no embedding) is fine too.
+            verdict, vec = got if isinstance(got, tuple) else (got, None)
         except Exception as e:
             log(f"[call] voice check failed ({e!r}"[:120]
                 + "): treated as unverified")
-            verdict = "unsure"
+            verdict, vec = "unsure", None
         if not self.live:
             return
         where = callroute.route(text, verdict, self.kid_mode,
@@ -124,7 +135,7 @@ class Call:
             await self.handle(text, spoke_from=u.opened_at, source="call")
         elif where == "ignore":
             # kid mode off: nothing at all, not even a mute
-            log(f"[call] ignored ({self._voice_label(u)}): {text}")
+            log(f"[call] ignored ({self.voices.label(vec)}): {text}")
         elif where == "mute":
             # playback stops, and a guest reply stops generating; Joe's
             # turn (Turns) and any permission prompt are never touched
@@ -134,15 +145,7 @@ class Call:
         elif where == "drop":
             log(f"[call] dropped (unverified): {text}")
         else:
-            await self._to_guest(text)
-
-    def _voice_label(self, u):
-        if self._label is None:
-            return "Voice ?"
-        try:
-            return str(self._label(u))
-        except Exception:
-            return "Voice ?"
+            await self._to_guest(text, self.voices.label(vec))
 
     # ---- kid mode (a tap) ------------------------------------------------
 
@@ -168,9 +171,10 @@ class Call:
                 self.floor.silence("superseded")
             await self._cancel_reply()
 
-    async def _to_guest(self, text):
+    async def _to_guest(self, text, voice="Voice ?"):
         self.floor.silence("superseded")
-        signals.guest_feed("guest", text)
+        log(f"[guest] {voice}: {text}")
+        signals.guest_feed("guest", text, voice=voice)
         self._gen += 1
         gen = self._gen
         await self._cancel_reply()
@@ -236,6 +240,7 @@ class Call:
         self.live = False
         self.ended_reason = reason
         self.kid_mode = False         # it lives and dies with the call
+        self.voices.clear()           # the guest labels die with it too
         if self.floor.active():
             self.floor.silence("call_dropped")
         await self._cancel_reply()

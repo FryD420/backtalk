@@ -132,10 +132,11 @@ def build(verdict):
         g = FakeGuest()
         guests.append(g)
         return g
-    verify = verdict if callable(verdict) else (lambda u: verdict)
+    raw = verdict if callable(verdict) else (lambda u: verdict)
+    one_voice = np.eye(8, dtype=np.float32)[0]
     c = call_mod.Call("S23", mouth, floor, turns, fake_handle,
-                      guest_factory, verify, GuestRequests(),
-                      send=lambda m: None, label=lambda u: "Voice 1")
+                      guest_factory, lambda u: (raw(u), one_voice),
+                      GuestRequests(), send=lambda m: None)
     return dict(call=c, mouth=mouth, floor=floor, turns=turns,
                 handle_calls=handle_calls, guests=guests, unspoken=unspoken)
 
