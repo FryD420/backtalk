@@ -54,6 +54,7 @@ import queue
 import socket
 import struct
 import threading
+import time
 
 import numpy as np
 
@@ -89,7 +90,7 @@ def encode(kind: int, payload: bytes) -> bytes:
 
 
 def encode_json(obj: dict) -> bytes:
-    payload = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    payload = json.dumps(obj, separators=(",", ":"), allow_nan=False).encode("utf-8")
     if len(payload) > MAX_JSON:
         raise WireError("JSON over 4096 bytes")
     return encode(TYPE_JSON, payload)
@@ -148,7 +149,7 @@ def parse_control(payload: bytes) -> dict | None:
     non-empty string device, call/end, enroll/car. None otherwise."""
     try:
         obj = json.loads(payload.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+    except Exception:       # bad UTF-8/JSON, and RecursionError on deep nesting
         return None
     if not isinstance(obj, dict):
         return None
@@ -258,8 +259,10 @@ class _Conn:
 
 
 class PhoneLine:
-    def __init__(self, port, on_start, on_audio, on_control, on_close, log=print):
+    def __init__(self, port, on_start, on_audio, on_control, on_close, log=print,
+                 handshake_s=HANDSHAKE_S):
         self.port = port
+        self._handshake_s = handshake_s
         self._on_start = on_start
         self._on_audio = on_audio
         self._on_control = on_control
@@ -361,9 +364,18 @@ class PhoneLine:
         released = False
         reason = "dropped"
         try:
-            conn.sock.settimeout(HANDSHAKE_S)
+            # one deadline for the whole handshake, not per recv: a peer
+            # trickling a byte at a time must not hold a pending slot
+            deadline = time.monotonic() + self._handshake_s
             dec = Decoder()
             while True:
+                if not conn.started:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        self._log("[phoneline] no call/start before the deadline, refused")
+                        reason = "refused"
+                        break
+                    conn.sock.settimeout(left)
                 try:
                     data = conn.sock.recv(65536)
                 except OSError:
@@ -488,7 +500,11 @@ class PhoneLine:
 
     def close_current(self, reason):
         """End the live call: {"call": "ended", "reason": reason}, then
-        close. No call live: nothing happens."""
+        close. A reason outside END_REASONS goes out as "shutdown".
+        No call live: nothing happens."""
+        if reason not in END_REASONS:
+            self._log(f"[phoneline] unknown end reason {reason!r}, sending shutdown")
+            reason = "shutdown"
         with self._lock:
             conn = self._current
         if conn is not None:

@@ -348,6 +348,52 @@ msgs, _, closed = c.drain()
 check("a raising callback is logged, never fatal", closed and any("failed" in s for s in boom.logs))
 c.close()
 
+# review fixes: deep nesting, a whole-handshake deadline, close reasons, NaN
+deep = b"[" * 4000
+check("parse_control: a deeply nested payload is None, never raises",
+      parse_control(deep) is None)
+n_starts, n_closes = len(r.starts), len(r.closes)
+c = Client(port)
+c.send(START)
+wait_for(lambda: len(r.starts) == n_starts + 1)
+c.send(encode(1, deep))
+time.sleep(0.3)
+check("a deeply nested control after start is refused and logged, the call carries on",
+      len(r.closes) == n_closes and line.send_json({"state": "idle"}) is True
+      and not any("Traceback" in s for s in r.logs))
+check("NaN is never put on the wire", line.send_json({"x": float("nan")}) is False)
+line.close_current("bogus")
+msgs, _, closed = c.drain()
+check("close_current with an unknown reason falls back to shutdown",
+      msgs[-1:] == [{"call": "ended", "reason": "shutdown"}] and closed
+      and wait_for(lambda: r.closes[-1:] == ["shutdown"]))
+c.close()
+
+hs = Rec()
+p3 = free_port()
+hl = PhoneLine(p3, hs.on_start, hs.on_audio, hs.on_control, hs.on_close, hs.log,
+               handshake_s=0.5)
+hl.start()
+c = Client(p3)
+t0 = time.monotonic()
+trickled_closed = False
+part = START[:-1]
+for i in range(len(part)):          # one byte every 0.15 s, never finishing
+    try:
+        c.send(part[i:i + 1])
+    except OSError:
+        trickled_closed = True
+        break
+    time.sleep(0.15)
+    if time.monotonic() - t0 > 3:
+        break
+if not trickled_closed:
+    _, _, trickled_closed = c.drain(timeout=2)
+took = time.monotonic() - t0
+c.close()
+check("a trickling client is closed at the whole-handshake deadline",
+      trickled_closed and took < 2.5 and hs.starts == [])
+
 # signals.on_state
 seen = []
 signals._STATE_FILE = os.path.join(tempfile.mkdtemp(prefix="backtalk-state-"), ".voice_state")
