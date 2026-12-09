@@ -84,7 +84,13 @@ class FakeGuestClient:
     async def disconnect(self):
         self.connected = False
 
+    deliver_then_cancel = False    # the prompt goes out, then a cancel lands
+
     async def query(self, prompt):
+        if self.deliver_then_cancel:
+            self.deliver_then_cancel = False
+            self.sent.append(prompt)
+            raise asyncio.CancelledError()
         if self.fail_query is not None:
             e, self.fail_query = self.fail_query, None
             raise e
@@ -182,8 +188,11 @@ async def review_fixes(cfg_dir):
     check("fix1: a close after the result needs no drain (no interrupt)",
           got == ["One.", "Two"] and c.interrupts == 0 and out == ["Three."])
 
-    # fix 1: cancelled inside query(), before anything was sent
-    c.fail_query = asyncio.CancelledError()
+    # fix D: cancelled inside query(). asyncio's write() buffers before
+    # drain() awaits, so the prompt may already be on its way: a started
+    # query counts as sent, and the next turn drains it first (otherwise
+    # every later answer would be one turn behind).
+    c.deliver_then_cancel = True
     try:
         async for _ in b.ask_stream("lost"):
             pass
@@ -191,8 +200,9 @@ async def review_fixes(cfg_dir):
         pass
     c.frames = [delta("Four. "), result()]
     out = [s async for s in b.ask_stream("again")]
-    check("fix1: a cancel before the query was sent needs no drain",
-          c.interrupts == 0 and out == ["Four."])
+    check("fixD: a cancel inside query() still drains before the next turn",
+          "lost" in c.sent and c.interrupts == 1 and out == ["Four."])
+    c.interrupts = 0
 
     # fix 2: a drain whose restart fails still speaks the sorry line
     c.frames = [delta("Long story. "), delta("More. "), result()]
@@ -250,6 +260,34 @@ async def review_fixes(cfg_dir):
     check("fix4: ...and nothing else under projects",
           other.exists() and live.exists())
 
+    # fix A: the log says "deleted" only when the folder is really gone.
+    # A held-open file (the CLI still writing) blocks the delete on Windows.
+    said = []
+    real_log, G.log = G.log, said.append
+    try:
+        cwd = tempfile.mkdtemp(prefix="backtalk-guest-")
+        held = projects / G._project_slug(cwd)
+        held.mkdir(parents=True)
+        f = open(held / "s.jsonl", "w", encoding="utf-8")
+        try:
+            G._forget_transcripts(cwd)
+            blocked = held.exists()
+        finally:
+            f.close()
+        check("fixA: a blocked delete never logs 'deleted'",
+              not blocked or not any("deleted" in s for s in said))
+        check("fixA: ...and says the delete failed",
+              not blocked or any("could not delete" in s for s in said))
+        said.clear()
+        G._forget_transcripts(cwd)
+        check("fixA: a real delete logs 'deleted'",
+              not held.exists() and any("deleted" in s for s in said))
+        shutil.rmtree(cwd, ignore_errors=True)
+    finally:
+        G.log = real_log
+    check("fixA: the held-open case was really exercised (Windows)",
+          blocked or os.name != "nt")
+
 
 def main():
     tmp = tempfile.mkdtemp(prefix="guest-test-")
@@ -305,6 +343,22 @@ def main():
               opts.include_partial_messages is True)
         check("options: extra_args is exactly strict-mcp-config",
               opts.extra_args == {"strict-mcp-config": None})
+        # fix C: CLAUDE_CODE_PROJECT_DIR_NAME replaces the transcript
+        # folder name outright, and the SDK passes the parent env through.
+        # The SDK can override a key but not remove it (subprocess_cli.py
+        # 0.2.165: {**inherited, ..., **options.env}); the CLI 2.1.294
+        # ignores "" (nEo: `if(!e||...)return`). So the guest pins it "".
+        check("fixC: options.env pins CLAUDE_CODE_PROJECT_DIR_NAME empty",
+              opts.env == {"CLAUDE_CODE_PROJECT_DIR_NAME": ""})
+        parent = {"CLAUDE_CODE_PROJECT_DIR_NAME": "E--my-agent", "X": "1"}
+        merged = {**parent, "CLAUDE_CODE_ENTRYPOINT": "sdk-py", **opts.env}
+        check("fixC: a parent's value is overridden in the merge",
+              merged["CLAUDE_CODE_PROJECT_DIR_NAME"] == "" and merged["X"] == "1")
+        import inspect
+        src = inspect.getsource(SubprocessCLITransport.connect)
+        check("fixC: the SDK still merges options.env last (source check)",
+              src.find("**inherited_env") < src.find("**self._options.env")
+              and src.find("**inherited_env") != -1)
         check("options: cwd and model as given",
               str(opts.cwd) == tmp and opts.model == "m")
 

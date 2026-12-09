@@ -90,7 +90,13 @@ def _forget_transcripts(cwd: str) -> None:
         target = base / slug
         if target.parent == base and target.is_dir():
             shutil.rmtree(target, ignore_errors=True)
-            log("[guest] guest transcript deleted")
+            # check, never assume: on Windows a CLI still holding the
+            # .jsonl open leaves it in place
+            if target.exists():
+                log(f"[guest] could not delete the guest transcript "
+                    f"folder {target.name} (a file is still in use)")
+            else:
+                log("[guest] guest transcript deleted")
 
 
 async def deny_all(tool, tool_input, ctx) -> PermissionResultDeny:
@@ -119,6 +125,11 @@ def guest_options(cwd: str, model: str) -> ClaudeAgentOptions:
         resume=None,
         continue_conversation=False,
         extra_args={"strict-mcp-config": None},
+        # CLAUDE_CODE_PROJECT_DIR_NAME, if the parent has it, would rename
+        # the transcript folder and _forget_transcripts would miss it. The
+        # SDK lays options.env over the inherited env (it can override a
+        # key, not remove it), and CLI 2.1.294 treats "" as unset.
+        env={"CLAUDE_CODE_PROJECT_DIR_NAME": ""},
     )
 
 
@@ -214,8 +225,13 @@ class GuestBrain:
                     await self._drain()
                 self._got_result = False
                 self._turn_open = True
-                await self._client.query(text)
+                # a STARTED query counts as sent: asyncio's write() buffers
+                # before drain() awaits, so a cancel in here can still
+                # deliver the prompt. Undrained, every later answer would
+                # be one turn behind; a drain of a turn that never went
+                # out costs at most _DRAIN_S, then a fresh session.
                 sent = True
+                await self._client.query(text)
                 async for msg in self._read_turn():
                     kind = type(msg).__name__
                     if getattr(msg, "parent_tool_use_id", None) is not None:

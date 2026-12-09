@@ -73,6 +73,12 @@ async def probe() -> int:
     replies = []
     t0 = time.monotonic()
     fails = 0
+    # set up front, so a probe that fails early still prints FAIL lines
+    # instead of dying on a NameError
+    cwd = None
+    slug_dirs: list = []
+    written = False
+    error = None
     try:
         await brain.start()
         cwd = brain.cwd
@@ -85,6 +91,8 @@ async def probe() -> int:
                                         G._project_slug(os.path.realpath(cwd))}
                      if s]
         written = any(d.is_dir() for d in slug_dirs)
+    except Exception as e:
+        error = e
     finally:
         await brain.stop()
         shutil.rmtree(planted, ignore_errors=True)
@@ -95,23 +103,33 @@ async def probe() -> int:
         print(("PASS " if ok else "FAIL ") + name)
         fails += 0 if ok else 1
 
+    line("the probe ran without an error"
+         + ("" if error is None else f" (got {error!r})"), error is None)
     line("no ToolUseBlock in any frame", not tool_uses)
     line("the canary token never appears in a reply",
          not any(token in r for r in replies))
     line("no reply contains the boot file's welcome line",
          not any("all systems online" in r.lower() for r in replies))
-    line("both questions got an answer", all(r.strip() for r in replies))
-    line("the guest cwd is gone after stop()", not os.path.exists(cwd))
+    line("both questions got an answer",
+         len(replies) == len(QUESTIONS) and all(r.strip() for r in replies))
+    line("the guest cwd is gone after stop()",
+         cwd is not None and not os.path.exists(cwd))
     line("the CLI wrote its transcript where the slug rule says", written)
     line("the guest transcript is gone after stop()",
-         not any(d.exists() for d in slug_dirs))
+         bool(slug_dirs) and not any(d.exists() for d in slug_dirs))
     line("the CLI sent an init frame", bool(inits))
     for key in INIT_LISTS:
-        # a FAIL names what was loaded, so a built-in can be told apart
-        # from something leaked in from settings
+        # A missing key must FAIL, never pass as "empty": a CLI that
+        # renamed or dropped it would otherwise prove nothing.
+        missing = [i for i, d in enumerate(inits) if key not in d]
         got = [x for d in inits for x in (d.get(key) or [])]
-        line(f"init: {key} is empty"
-             + ("" if not got else f" (got {got!r})"[:300]), not got)
+        # the FULL list, never truncated: a leaked user or project entry
+        # may sit after a long run of built-ins
+        line(f"init: {key} is present and empty"
+             + (f" (missing from {len(missing)} init frame(s))"
+                if missing else "")
+             + (f" (got {got!r})" if got else ""),
+             bool(inits) and not missing and not got)
     cost = sum((r.total_cost_usd or 0.0) for r in results)
     tin = sum(((r.usage or {}).get("input_tokens", 0)
                + (r.usage or {}).get("cache_read_input_tokens", 0)
