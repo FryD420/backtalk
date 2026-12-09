@@ -24,11 +24,18 @@ complete utterance is heard, then returns its transcript. Endpointing:
 an utterance opens after ~120ms of sustained speech, closes after
 `silence_ms` of trailing quiet. A `gate` callable can suppress
 listening (so the open mic ignores the speakers unless barge-in is on).
+
+Both read frames through a FrameSource. The desk mic is MicSource; a
+phone call feeds the same endpointing from frames that arrive over a
+socket. Ears.endpoint() is the endpointing alone and never transcribes.
 """
 import platform
 import re
 import sys
 import threading
+import time
+from dataclasses import dataclass
+from typing import Protocol
 
 import numpy as np
 import sounddevice as sd
@@ -341,6 +348,50 @@ def transcribe(pcm: np.ndarray) -> str:
     return _NONSPEECH.sub("", text).strip()
 
 
+class FrameSource(Protocol):
+    """Where the ears get audio. A context manager (entering opens it,
+    leaving closes it); read() blocks until one FRAME_LEN-sample mono
+    int16 frame is ready and returns it as a 1-D array. A read that
+    fails raises, and the failure reaches the caller unchanged."""
+
+    def __enter__(self) -> "FrameSource": ...
+
+    def __exit__(self, *exc) -> object: ...
+
+    def read(self) -> np.ndarray: ...
+
+
+class MicSource:
+    """The desk mic as a FrameSource: exactly the calls the ears have
+    always made. The stream opens on enter, not on construction."""
+
+    def __init__(self):
+        self._stream = None
+
+    def __enter__(self) -> "MicSource":
+        self._stream = _open_mic()
+        self._stream.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        stream, self._stream = self._stream, None
+        return stream.__exit__(*exc)
+
+    def read(self) -> np.ndarray:
+        return self._stream.read(FRAME_LEN)[0][:, 0].copy()
+
+
+@dataclass(frozen=True)
+class Utterance:
+    """One endpointed utterance, not yet transcribed. `opened_at` is
+    time.monotonic() when the utterance opened (the OPEN_FRAMES-th
+    speech frame in a row); `speech_s` is the frames in `pcm` the VAD
+    called speech, times FRAME_MS."""
+    pcm: np.ndarray
+    opened_at: float
+    speech_s: float
+
+
 class Ears:
     def __init__(self, aggressiveness: int = 2, silence_ms: int = 480):
         self.vad = webrtcvad.Vad(aggressiveness)
@@ -352,54 +403,82 @@ class Ears:
         self.in_utterance = False
 
     def listen_once(self, gate=None, timeout_s: float | None = None,
-                    abort=None) -> str | None:
+                    abort=None, source: FrameSource | None = None
+                    ) -> str | None:
         """Block until one utterance completes; return transcript
         (or None on timeout). An `abort` callable is checked every
         frame; returning True closes the mic and returns None, which
         is how a live switch back to push-to-talk shuts the open mic
-        down promptly instead of after one more utterance."""
+        down promptly instead of after one more utterance. `source`
+        defaults to the desk mic.
+
+        in_utterance stays True through the transcription, as it always
+        has (the floor must not cut in while the words are still being
+        turned into text), and drops on every return path."""
         try:
-            return self._listen_once(gate, timeout_s, abort)
+            u = self._endpoint(MicSource() if source is None else source,
+                               gate, timeout_s, abort)
+            return None if u is None else transcribe(u.pcm)
         finally:
             self.in_utterance = False
 
-    def _listen_once(self, gate, timeout_s, abort):
+    def endpoint(self, source: FrameSource, gate=None,
+                 timeout_s: float | None = None,
+                 abort=None) -> Utterance | None:
+        """Block until one utterance completes on `source` and return it
+        untranscribed, or None on timeout or abort. Same VAD, pre-roll,
+        noise rule and caps as listen_once. in_utterance is False on
+        every return."""
+        try:
+            return self._endpoint(source, gate, timeout_s, abort)
+        finally:
+            self.in_utterance = False
+
+    def _endpoint(self, source, gate, timeout_s, abort):
         frames: list[np.ndarray] = []
         ring: list[np.ndarray] = []   # pre-roll so the first syllable survives
+        ring_speech: list[bool] = []  # the VAD's call on each ring frame
         speech_run = 0
         silence_run = 0
         speech_total = 0
+        speech_frames = 0             # VAD-speech frames in `frames`
+        opened_at = 0.0
         in_utterance = False
         elapsed = 0.0
 
-        with _open_mic() as stream:
+        with source:
             while True:
-                block, _ = stream.read(FRAME_LEN)
+                mono = source.read()
                 elapsed += FRAME_MS / 1000
                 if abort and abort():
                     return None
                 if timeout_s and elapsed > timeout_s and not in_utterance:
                     return None
-                mono = block[:, 0].copy()
                 if gate and gate():
                     # speakers are talking and barge-in isn't on: ignore
                     ring.clear()
+                    ring_speech.clear()
                     continue
                 is_speech = self.vad.is_speech(mono.tobytes(), RATE)
                 if not in_utterance:
                     ring.append(mono)
+                    ring_speech.append(is_speech)
                     if len(ring) > 8:
                         ring.pop(0)
+                        ring_speech.pop(0)
                     speech_run = speech_run + 1 if is_speech else 0
                     if speech_run >= OPEN_FRAMES:
                         in_utterance = True
                         self.in_utterance = True
+                        opened_at = time.monotonic()
                         frames = ring[:]
+                        speech_frames = sum(ring_speech)
                         silence_run = 0
                 else:
                     frames.append(mono)
                     if is_speech:
                         speech_total += 1
+                        speech_frames += 1
                         silence_run = 0
                     else:
                         silence_run += 1
@@ -410,25 +489,28 @@ class Ears:
                             # a sentence — keep listening
                             in_utterance = False
                             self.in_utterance = False
-                            frames, ring = [], []
+                            frames, ring, ring_speech = [], [], []
                             speech_run = speech_total = 0
                             continue
-                        return transcribe(np.concatenate(frames))
+                        return Utterance(np.concatenate(frames), opened_at,
+                                         speech_frames * FRAME_MS / 1000)
 
 
-def record_held(is_held, max_s: float = 60.0, min_s: float = 0.25) -> str | None:
+def record_held(is_held, max_s: float = 60.0, min_s: float = 0.25,
+                source: FrameSource | None = None) -> str | None:
     """Hold-to-talk capture: record raw audio while is_held() is True,
     then transcribe. The button is the VAD — no endpointing. Returns
-    None for taps shorter than min_s (accidental presses)."""
+    None for taps shorter than min_s (accidental presses). `source`
+    defaults to the desk mic."""
     frames: list[np.ndarray] = []
-    with _open_mic() as stream:
+    if source is None:
+        source = MicSource()
+    with source:
         while is_held() and len(frames) * FRAME_MS / 1000 < max_s:
-            block, _ = stream.read(FRAME_LEN)
-            frames.append(block[:, 0].copy())
+            frames.append(source.read())
         # a small tail so the last word isn't clipped at release
         for _ in range(6):
-            block, _ = stream.read(FRAME_LEN)
-            frames.append(block[:, 0].copy())
+            frames.append(source.read())
     if len(frames) * FRAME_MS / 1000 < min_s:
         return None
     return transcribe(np.concatenate(frames))
