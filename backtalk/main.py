@@ -153,6 +153,12 @@ def _norm_speech(text):
     return " ".join("".join(out).split())
 
 
+def _is_quit(text):
+    """A quit phrase counts only as the WHOLE utterance. A substring test
+    hung up the line on "I'll hang up the call and we'll do it later"."""
+    return _norm_speech(text) in {_norm_speech(q) for q in QUIT_PHRASES}
+
+
 def _deny_pending(reason=_INTERRUPT_ANSWER):
     """Resolve a pending spoken ask as a deny. Called whenever the
     person talks over the reply that posed it (or stops it), so the ask
@@ -183,7 +189,7 @@ def _route_pending_answer(text, spoke_from=None):
         return False
     started_after = (spoke_from is None
                      or spoke_from >= _PERM["asked_at"])
-    if _norm_speech(text) in {_norm_speech(q) for q in QUIT_PHRASES}:
+    if _is_quit(text):
         f.set_result("no")
         return False                 # falls through to the quit body
     if started_after and not isinstance(text, inbox.InboxText):
@@ -955,11 +961,10 @@ def make_handler(turns, floor, mouth, run_console, end_call=None):
                     "confirm", "confirmed", "yes confirm",
                     "yes confirmed"):
                 verb = pend + ":confirmed"
-            elif not expired and not any(q in text.lower()
-                                         for q in QUIT_PHRASES):
+            elif not expired and not _is_quit(text):
                 mouth.say("Staying as we are.")
                 return True
-        if any(q in text.lower() for q in QUIT_PHRASES):
+        if _is_quit(text):
             if source == "call":
                 # A call is not the voice line: hang up the call only.
                 log("[call] quit phrase on the call: ending the call")

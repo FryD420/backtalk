@@ -31,7 +31,13 @@ _CONFIRM_WORDS = frozenset({"confirm", "confirmed", "yes confirm",
 
 
 def _has_quit(text, quit_phrases):
-    """Same substring rule as handle()'s quit check."""
+    """Same whole-utterance rule as handle()'s quit check."""
+    norm = main._norm_speech(text or "")
+    return norm in {main._norm_speech(q) for q in quit_phrases}
+
+
+def _mentions_quit(text, quit_phrases):
+    """Stricter, for unverified voices: a quit phrase ANYWHERE drops it."""
     low = (text or "").lower()
     return any(q in low for q in quit_phrases)
 
@@ -48,7 +54,7 @@ def route(text: str, verdict: Verdict, kid_mode: bool,
     if main.is_stop_phrase(text):
         return "mute"
     norm = main._norm_speech(text)
-    if (_has_quit(text, quit_phrases)
+    if (_mentions_quit(text, quit_phrases)
             or main.console_match(text)
             or norm in main._YES
             or norm in _CONFIRM_WORDS

@@ -49,7 +49,12 @@ check("1. verified words go to Joe's path",
       route("what's on today", "match", False, Q) == "joe")
 check("2. verified quit ends the call",
       route("goodbye jarvis", "match", False, Q) == "end_call")
-check("3. unsure 'stop' mutes", route("stop", "unsure", True, Q) == "mute")
+check("2b. verified quit phrase INSIDE a sentence is just words",
+      route("I'll hang up jarvis later and we'll do it then", "match",
+            False, Q) == "joe")
+check("2c. verified quit with Whisper punctuation still ends the call",
+      route("Goodbye, Jarvis.", "match", False, Q) == "end_call")
+check("3. unsure 'stop' mutes",route("stop", "unsure", True, Q) == "mute")
 check("4. unsure 'yes' is dropped", route("yes", "unsure", True, Q) == "drop")
 check("5. unverified console phrase is dropped",
       route("clear the session", "no_match", True, Q) == "drop")
