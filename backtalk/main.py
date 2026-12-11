@@ -1703,4 +1703,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # `-m backtalk.main` runs this file as __main__, and call.py imports it
+    # again as backtalk.main: run THAT copy so the two share CURRENT_CALL,
+    # CALL_SAY and the rest (2026-12-10: kid mode saw "no call is live")
+    from backtalk import main as _pkg
+    _pkg.main()
