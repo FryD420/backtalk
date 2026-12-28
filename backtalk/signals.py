@@ -28,8 +28,10 @@ is the whole integration surface:
   .voice_activity     JSON {ts, turn_started, line} — what the agent is
                       doing RIGHT NOW during a turn ("Read: foo.py");
                       deleted when the turn ends
-  .voice_rate_limits  JSON {window: {utilization, resets_at}} — only
-                      written when show_usage is on
+  .voice_rate_limits  JSON {window: {utilization, resets_at}}, or
+                      {window: {"unlimited": true}} for a window the
+                      plan does not limit — only written when
+                      show_usage is on
   .voice_unspoken     JSON lines {ts, origin, reason, what, partial,
                       text} — agent text that was NOT spoken (cut off,
                       capped, background news while it was switched
@@ -507,7 +509,8 @@ def set_rate_limit(window: str, utilization, resets_at):
     at a time and a face wants to draw both at once. `utilization` is a
     0..1 fraction (or None when the window has not reported a number
     yet, which is a real state and not an error); `resets_at` is a unix
-    epoch.
+    epoch. A window the plan does not limit gets the marker from
+    set_rate_limit_unlimited below instead.
 
     NOTHING CALLS THIS UNLESS show_usage IS ON. That is a privacy
     default, not a performance one: this is the account holder's own
@@ -518,8 +521,27 @@ def set_rate_limit(window: str, utilization, resets_at):
     Never raises."""
     if not window:
         return
-    _rate_limits[window] = {"utilization": utilization,
-                            "resets_at": resets_at}
+    _put_rate_limit(window, {"utilization": utilization,
+                             "resets_at": resets_at})
+
+
+def set_rate_limit_unlimited(window: str):
+    """One usage window the plan does not limit: {"unlimited": true}.
+
+    The marker REPLACES the window's entry. Without it, the merge above
+    kept the last reading of a window the report had stopped carrying:
+    on 2026-12-28 Joe's plan dropped the five-hour limit and the Jarvis
+    app sat on a five-hour 96% that no longer existed. A later real
+    reading replaces the marker the same way. Deciding that a window is
+    unlimited is the caller's job (brain._pull_rate_limits); this only
+    records it. Same show_usage rule as set_rate_limit. Never raises."""
+    if not window:
+        return
+    _put_rate_limit(window, {"unlimited": True})
+
+
+def _put_rate_limit(window: str, entry: dict):
+    _rate_limits[window] = entry
     try:
         with open(_RATE_LIMIT_FILE, "w") as f:
             f.write(json.dumps(_rate_limits))

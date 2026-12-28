@@ -544,16 +544,33 @@ class WarmBrain:
 
         Spawned as its own task by the pipe reader, NEVER awaited by it:
         five seconds of a paused reader is exactly the backpressure stall
-        the reader exists to prevent."""
+        the reader exists to prevent.
+
+        AN EMPTY WINDOW CAN MEAN UNLIMITED (2026-12-28: Joe's plan
+        dropped the five-hour limit, and the report came back with
+        five_hour null). When a window is empty (null, missing or {})
+        and the other one is filled in, the plan does not limit the
+        empty one, and it is recorded as {"unlimited": true}. That
+        marker also replaces the window's last reading, which the merge
+        would otherwise keep on screen forever. When every window is
+        empty nothing can be told, so nothing is written. Only the two
+        windows read here count; the report's other blocks are not
+        windows any face shows."""
         if not CFG.get("show_usage"):
             return
         try:
             usage = await asyncio.wait_for(
                 self._client._query._send_control_request(
                     {"subtype": "get_usage"}), 5)
-            for window in ("five_hour", "seven_day"):
-                w = (usage.get("rate_limits") or {}).get(window)
-                if not w:
+            rl = usage.get("rate_limits") or {}
+            wins = {name: rl.get(name) for name in ("five_hour", "seven_day")}
+            filled = any(isinstance(w, dict) and w for w in wins.values())
+            for window, w in wins.items():
+                if w is None or w == {}:
+                    if filled:
+                        signals.set_rate_limit_unlimited(window)
+                    continue
+                if not isinstance(w, dict):
                     continue
                 # Two spellings accepted deliberately: this shape is not
                 # documented anywhere, so the cheap tolerance is worth
