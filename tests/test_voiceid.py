@@ -10,7 +10,8 @@ memory and saves only their normalised mean.
 A fake embedder stands in for the model: one fixed unit vector per fake
 speaker plus a little noise, picked by the first sample of the fake pcm.
 No mic, no recording, no model. Every signals path and the voiceprint
-file point at a temp folder; the live bus is never touched.
+file point at a temp folder; the live bus is never touched. Check 0 reads
+the config defaults alone, never this machine's backtalk.json or overlay.
 
 Run:  .venv/Scripts/python tests/test_voiceid.py
 """
@@ -32,8 +33,30 @@ for name in [n for n in dir(signals)
     setattr(signals, name,
             os.path.join(tmp, os.path.basename(getattr(signals, name))))
 
-from backtalk import voiceid  # noqa: E402
-from backtalk.config import CFG  # noqa: E402
+from backtalk import config, voiceid  # noqa: E402
+
+
+def defaults_only():
+    """config.load() over an empty backtalk.json and no overlay, restoring
+    the real paths after: the same isolation as test_local_overlay.py.
+    Check 0 is about the shipped DEFAULTS. Loading this machine's own
+    backtalk.json and backtalk.local.json failed it on any machine whose
+    overlay sets one of those keys, such as phone_line_port 8797 for a
+    machine with the phone line on."""
+    d = tempfile.mkdtemp(prefix="backtalk-voiceid-cfg-")
+    shared = os.path.join(d, "backtalk.json")
+    with open(shared, "w", encoding="utf-8") as f:
+        json.dump({}, f)
+    old = config.CONFIG_PATH, config.LOCAL_CONFIG_PATH
+    try:
+        config.CONFIG_PATH = Path(shared)
+        config.LOCAL_CONFIG_PATH = Path(d) / "backtalk.local.json"
+        return config.load()
+    finally:
+        config.CONFIG_PATH, config.LOCAL_CONFIG_PATH = old
+
+
+CFG = defaults_only()
 
 failures = []
 
